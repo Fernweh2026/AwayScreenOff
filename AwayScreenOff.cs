@@ -167,6 +167,33 @@ namespace AwayScreenOff
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        public const int WTS_CURRENT_SESSION = -1;
+        public const int WTSSessionInfoEx = 25;
+        public const int WTS_SESSIONSTATE_LOCK = 0;
+
+        [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool WTSQuerySessionInformation(
+            IntPtr hServer,
+            int sessionId,
+            int wtsInfoClass,
+            out IntPtr ppBuffer,
+            out uint pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        public static extern void WTSFreeMemory(IntPtr pMemory);
     }
 
     internal sealed class InputBlocker : IDisposable
@@ -316,6 +343,64 @@ namespace AwayScreenOff
                 if (hDesktop != IntPtr.Zero)
                 {
                     NativeMethods.CloseDesktop(hDesktop);
+                }
+            }
+        }
+
+        public static uint GetIdleTimeMs()
+        {
+            try
+            {
+                var lii = new NativeMethods.LASTINPUTINFO();
+                lii.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.LASTINPUTINFO));
+                if (!NativeMethods.GetLastInputInfo(ref lii))
+                {
+                    return uint.MaxValue;
+                }
+                return unchecked((uint)Environment.TickCount - lii.dwTime);
+            }
+            catch
+            {
+                return uint.MaxValue;
+            }
+        }
+
+        public static bool IsSessionLocked()
+        {
+            IntPtr buf = IntPtr.Zero;
+            uint bytes = 0;
+            try
+            {
+                if (!NativeMethods.WTSQuerySessionInformation(
+                    IntPtr.Zero,
+                    NativeMethods.WTS_CURRENT_SESSION,
+                    NativeMethods.WTSSessionInfoEx,
+                    out buf,
+                    out bytes))
+                {
+                    return false;
+                }
+                if (buf == IntPtr.Zero || bytes < 20)
+                {
+                    return false;
+                }
+                int level = Marshal.ReadInt32(buf, 0);
+                if (level != 1)
+                {
+                    return false;
+                }
+                int sessionFlags = Marshal.ReadInt32(buf, 16);
+                return sessionFlags == NativeMethods.WTS_SESSIONSTATE_LOCK;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero)
+                {
+                    NativeMethods.WTSFreeMemory(buf);
                 }
             }
         }
@@ -773,20 +858,32 @@ namespace AwayScreenOff
         private readonly System.Windows.Forms.Timer _exitTimer;
 
         private IntPtr _powerNotifyHandle = IntPtr.Zero;
+        private DateTime _graceStartUtc;
         private DateTime _startedUtc;
+        private DateTime _sessionLockedUtc = DateTime.MinValue;
         private DateTime _lastMonitorOffSentUtc = DateTime.MinValue;
         private bool _awayActive;
         private bool _suspended;
+        private bool _sessionLocked;
         private bool _sessionLockedObserved;
         private bool _exiting;
         private int _lastDisplayState = -1;
         private int _nonDefaultDesktopCount;
         private int _monitorReOffCount;
+        private int _lockedSettleReOffCount;
 
         private const int GraceDelayMs = 1500;
+        private const int GracePollIntervalMs = 250;
+        private const int InputQuietThresholdMs = 1500;
+        private const int MaxGraceWaitMs = 6000;
         private const int BatteryPollIntervalMs = 30000;
         private const int DesktopWatchIntervalMs = 400;
         private const int MonitorReOffDebounceMs = 250;
+        private const int LockedSettleReOffDebounceMs = 400;
+        private const int LockedIdleReOffDelayMs = 12000;
+        private const int LockedSettleWindowMs = 10000;
+        private const int PostLockSettleWindowMs = 5000;
+        private const int MaxLockedSettleReOffAttempts = 5;
         private const int MonitorReOffCooldownMs = 1200;
         private const int MaxDurationMs = 3 * 60 * 60 * 1000;
         private static readonly TimeSpan MaxDuration = TimeSpan.FromHours(3);
@@ -893,11 +990,13 @@ namespace AwayScreenOff
                 return;
             }
 
-            // Set LIDACTION=0 immediately so closing the lid during the 1.5s grace delay won't sleep.
+            // Set LIDACTION=0 immediately so closing the lid during the grace delay won't sleep.
             bool lidOk = _lidGuard.EnableDoNothingOnLidClose();
             Logger.Log(string.Format("LidActionGuard: ok={0}, {1}", lidOk, _lidGuard.DiagnosticNote));
 
-            Logger.Log("Away sequence started; waiting " + GraceDelayMs + "ms grace delay.");
+            _graceStartUtc = DateTime.UtcNow;
+            Logger.Log("Away sequence started; waiting " + GraceDelayMs + "ms grace delay and quiet input.");
+            _graceTimer.Interval = GraceDelayMs;
             _graceTimer.Start();
         }
 
@@ -906,7 +1005,18 @@ namespace AwayScreenOff
             _graceTimer.Stop();
             if (_exiting) return;
 
-            // Run WinRT Bluetooth toggle off the STA UI thread to avoid blocking the message pump.
+            double elapsedMs = (DateTime.UtcNow - _graceStartUtc).TotalMilliseconds;
+            uint idleMs = DesktopHelper.GetIdleTimeMs();
+            if (idleMs < InputQuietThresholdMs && elapsedMs < MaxGraceWaitMs)
+            {
+                _graceTimer.Interval = GracePollIntervalMs;
+                _graceTimer.Start();
+                return;
+            }
+
+            Logger.Log(string.Format("Grace wait finished (elapsed={0:F0}ms, inputIdle={1}ms).", elapsedMs, idleMs));
+
+            // Run WinRT Bluetooth toggle off the STA UI thread before final screen-off.
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string btResult = BluetoothHelper.DisableBluetoothRadios();
@@ -936,21 +1046,32 @@ namespace AwayScreenOff
                 return;
             }
 
-            bool hooksOk = _inputBlocker.Install(null);
-            Logger.Log(string.Format(
-                "InputBlocker installed: ok={0}, kb={1}, mouse={2}, note={3}",
-                hooksOk,
-                _inputBlocker.IsKeyboardHooked,
-                _inputBlocker.IsMouseHooked,
-                _inputBlocker.DiagnosticNote));
-
-            if (!hooksOk)
+            bool alreadyLocked = DesktopHelper.IsSessionLocked();
+            if (!alreadyLocked)
             {
-                _inputBlocker.Uninstall();
-                _lidGuard.Restore();
-                ReleaseSingleInstanceLockSafe();
-                ShowNotificationAndExit("息屏保活启动失败", "未能挂载键鼠截断钩子，已自动恢复正常。", ToolTipIcon.Warning);
-                return;
+                bool hooksOk = _inputBlocker.Install(null);
+                Logger.Log(string.Format(
+                    "InputBlocker installed: ok={0}, kb={1}, mouse={2}, note={3}",
+                    hooksOk,
+                    _inputBlocker.IsKeyboardHooked,
+                    _inputBlocker.IsMouseHooked,
+                    _inputBlocker.DiagnosticNote));
+
+                if (!hooksOk)
+                {
+                    _inputBlocker.Uninstall();
+                    _lidGuard.Restore();
+                    ReleaseSingleInstanceLockSafe();
+                    ShowNotificationAndExit("息屏保活启动失败", "未能挂载键鼠截断钩子，已自动恢复正常。", ToolTipIcon.Warning);
+                    return;
+                }
+            }
+            else
+            {
+                _sessionLocked = true;
+                _sessionLockedUtc = DateTime.UtcNow;
+                _sessionLockedObserved = true;
+                Logger.Log("Session is already locked at away entry; skipping InputBlocker hooks.");
             }
 
             _keepAlive.Activate("AwayScreenOff keeping agent and downloads awake while screen is off");
@@ -965,15 +1086,59 @@ namespace AwayScreenOff
             _awayActive = true;
             _suspended = false;
             _nonDefaultDesktopCount = 0;
-
-            TurnOffDisplaySync();
+            _lockedSettleReOffCount = 0;
 
             _batteryTimer.Start();
             _maxDurationTimer.Start();
             _desktopWatchTimer.Start();
 
-            // Fallback check in case display didn't turn off on the first SC_MONITORPOWER=2.
+            // Execute monitor off strictly LAST after all guards, hooks, radios and timers are ready.
+            TurnOffDisplaySync();
+
+            // Fallback check in case display didn't turn off or bounced back on during Modern Standby transition.
             ScheduleKeepScreenOff(1500);
+        }
+
+        private bool IsInLockedSettleWindow()
+        {
+            if (!_sessionLocked) return false;
+            if (_lockedSettleReOffCount >= MaxLockedSettleReOffAttempts) return false;
+            DateTime now = DateTime.UtcNow;
+            bool nearStart = _startedUtc != DateTime.MinValue && (now - _startedUtc).TotalMilliseconds < LockedSettleWindowMs;
+            bool nearLock = _sessionLockedUtc != DateTime.MinValue && (now - _sessionLockedUtc).TotalMilliseconds < PostLockSettleWindowMs;
+            return nearStart || nearLock;
+        }
+
+        private int GetDisplayReOffDelayMs()
+        {
+            if (!_sessionLocked)
+            {
+                return MonitorReOffDebounceMs;
+            }
+            return IsInLockedSettleWindow() ? LockedSettleReOffDebounceMs : LockedIdleReOffDelayMs;
+        }
+
+        private void HandleSessionLocked(string source)
+        {
+            if (_exiting || _suspended || !_awayActive) return;
+
+            if (!_sessionLocked)
+            {
+                _sessionLocked = true;
+                _sessionLockedUtc = DateTime.UtcNow;
+                _sessionLockedObserved = true;
+                _nonDefaultDesktopCount = 0;
+                _inputBlocker.Uninstall();
+                try
+                {
+                    _trayIcon.Text = "息屏保活运行中（已锁屏保活，解锁后自动恢复）";
+                }
+                catch { }
+                Logger.Log("Session locked (" + source + "); releasing LL hooks while keeping power/lid guards and screen-off active.");
+            }
+
+            // Re-check display state shortly after lock because SessionLock/Modern Standby often lights up the lock screen.
+            ScheduleKeepScreenOff(500);
         }
 
         private void ScheduleKeepScreenOff(int delayMs)
@@ -989,12 +1154,20 @@ namespace AwayScreenOff
             _keepScreenOffTimer.Stop();
             if (!_awayActive || _exiting || _suspended) return;
 
-            string desktopName;
-            if (!DesktopHelper.IsInputDesktopDefault(out desktopName))
+            if (!_sessionLocked)
             {
-                Logger.Log("Input desktop is not Default (" + (desktopName ?? "inaccessible") + "); aborting monitor re-off and restoring.");
-                FinishAndRestore("检测到安全桌面或锁屏切换，已解除键鼠截断并恢复正常睡眠与合盖休眠。");
-                return;
+                string desktopName;
+                if (!DesktopHelper.IsInputDesktopDefault(out desktopName))
+                {
+                    if (DesktopHelper.IsSessionLocked())
+                    {
+                        HandleSessionLocked("KeepScreenOff/WTS");
+                        return;
+                    }
+                    Logger.Log("Input desktop is not Default (" + (desktopName ?? "inaccessible") + ") while unlocked; aborting monitor re-off and restoring.");
+                    FinishAndRestore("检测到安全桌面切换，已解除键鼠截断并恢复正常睡眠与合盖休眠。");
+                    return;
+                }
             }
 
             if (_lastDisplayState != 0)
@@ -1007,10 +1180,16 @@ namespace AwayScreenOff
                     return;
                 }
                 _monitorReOffCount++;
+                if (_sessionLocked && IsInLockedSettleWindow())
+                {
+                    _lockedSettleReOffCount++;
+                }
                 Logger.Log(string.Format(
-                    "Display state is {0} during away mode; re-sending SC_MONITORPOWER=2 (count={1}, blockedKb={2}, blockedMouse={3}).",
+                    "Display state is {0} during away mode (locked={1}); re-sending SC_MONITORPOWER=2 (count={2}, settleCount={3}, blockedKb={4}, blockedMouse={5}).",
                     _lastDisplayState,
+                    _sessionLocked,
                     _monitorReOffCount,
+                    _lockedSettleReOffCount,
                     _inputBlocker.BlockedKeyboardCount,
                     _inputBlocker.BlockedMouseCount));
                 TurnOffDisplaySync();
@@ -1019,7 +1198,7 @@ namespace AwayScreenOff
 
         private void OnDesktopWatchTick(object sender, EventArgs e)
         {
-            if (!_awayActive || _exiting || _suspended) return;
+            if (!_awayActive || _exiting || _suspended || _sessionLocked) return;
 
             string desktopName;
             if (DesktopHelper.IsInputDesktopDefault(out desktopName))
@@ -1028,11 +1207,17 @@ namespace AwayScreenOff
                 return;
             }
 
+            if (DesktopHelper.IsSessionLocked())
+            {
+                HandleSessionLocked("DesktopWatch/WTS");
+                return;
+            }
+
             _nonDefaultDesktopCount++;
             if (_nonDefaultDesktopCount >= 2)
             {
-                Logger.Log("Non-Default input desktop detected (" + (desktopName ?? "Winlogon/Secure") + "). Releasing input blocker.");
-                FinishAndRestore("检测到 Ctrl+Alt+Del 或锁屏界面，已解除键鼠截断并恢复正常睡眠与合盖休眠。");
+                Logger.Log("Non-Default unlocked input desktop detected (" + (desktopName ?? "Winlogon/Secure") + "). Releasing input blocker.");
+                FinishAndRestore("检测到 Ctrl+Alt+Del 或安全桌面界面，已解除键鼠截断并恢复正常睡眠与合盖休眠。");
             }
         }
 
@@ -1116,17 +1301,16 @@ namespace AwayScreenOff
             {
                 RunOnUiThread(delegate
                 {
-                    if (_exiting || _suspended) return;
-                    _sessionLockedObserved = true;
-                    FinishAndRestore("检测到系统锁屏，已解除键鼠截断并恢复正常睡眠与合盖休眠。");
+                    HandleSessionLocked("SessionSwitch.SessionLock");
                 });
             }
             else if (e.Reason == SessionSwitchReason.SessionUnlock)
             {
                 RunOnUiThread(delegate
                 {
-                    if (_suspended && !_exiting)
+                    if (!_exiting && (_suspended || _sessionLocked || _awayActive))
                     {
+                        _sessionLocked = false;
                         FinishAndRestore(null);
                     }
                 });
@@ -1190,6 +1374,14 @@ namespace AwayScreenOff
                 _sessionLockedObserved,
                 kbBlocked,
                 mouseBlocked));
+
+            if (DesktopHelper.IsSessionLocked())
+            {
+                Logger.Log("Session is locked at exit; skipping balloon notification so display is not woken.");
+                _trayIcon.Visible = false;
+                Close();
+                return;
+            }
 
             ShowNotificationAndExit("息屏保活已结束", body, ToolTipIcon.Info);
         }
@@ -1276,7 +1468,7 @@ namespace AwayScreenOff
                             Logger.Log("Console display state changed -> " + _lastDisplayState + " (0=Off,1=On,2=Dim)");
                             if (_awayActive && !_exiting && !_suspended && _lastDisplayState != 0)
                             {
-                                ScheduleKeepScreenOff(MonitorReOffDebounceMs);
+                                ScheduleKeepScreenOff(GetDisplayReOffDelayMs());
                             }
                         }
                     }
@@ -1455,7 +1647,12 @@ namespace AwayScreenOff
 
                 string desktopName;
                 bool isDefaultDesktop = DesktopHelper.IsInputDesktopDefault(out desktopName);
-                lines.Add(string.Format("input_desktop: is_default={0}, name={1}", isDefaultDesktop, desktopName ?? "null"));
+                lines.Add(string.Format(
+                    "input_desktop: is_default={0}, name={1}, session_locked={2}, input_idle_ms={3}",
+                    isDefaultDesktop,
+                    desktopName ?? "null",
+                    DesktopHelper.IsSessionLocked(),
+                    DesktopHelper.GetIdleTimeMs()));
 
                 using (var ib = new InputBlocker())
                 {
