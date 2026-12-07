@@ -1,8 +1,10 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -36,6 +38,14 @@ namespace AwayScreenOff
 
         public const uint ES_CONTINUOUS = 0x80000000;
         public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_SHOWWINDOW = 0x0040;
+
+        public const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        public const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
 
         public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
         public const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x00000001;
@@ -133,6 +143,21 @@ namespace AwayScreenOff
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool LockWorkStation();
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWindowPos(
+            IntPtr hWnd,
+            IntPtr hWndInsertAfter,
+            int X,
+            int Y,
+            int cx,
+            int cy,
+            uint uFlags);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -409,16 +434,19 @@ namespace AwayScreenOff
     internal sealed class PowerKeepAlive : IDisposable
     {
         private IntPtr _handle = IntPtr.Zero;
+        private bool _hasDisplayRequest;
         private bool _hasSystemRequest;
         private bool _hasExecutionRequest;
+        private bool _requireDisplay;
         private bool _disposed;
 
+        public bool DisplayRequestActive { get { return _hasDisplayRequest; } }
         public bool SystemRequestActive { get { return _hasSystemRequest; } }
         public bool ExecutionRequestActive { get { return _hasExecutionRequest; } }
         public bool LegacyExecutionStateActive { get; private set; }
         public string DiagnosticNote { get; private set; }
 
-        public void Activate(string reason)
+        public void Activate(string reason, bool requireDisplay)
         {
             if (_disposed)
             {
@@ -429,6 +457,7 @@ namespace AwayScreenOff
                 ReleaseHandleOnly();
             }
 
+            _requireDisplay = requireDisplay;
             var notes = new List<string>();
 
             var context = new NativeMethods.REASON_CONTEXT();
@@ -445,6 +474,17 @@ namespace AwayScreenOff
             }
             else
             {
+                if (requireDisplay)
+                {
+                    _hasDisplayRequest = NativeMethods.PowerSetRequest(
+                        _handle,
+                        NativeMethods.POWER_REQUEST_TYPE.PowerRequestDisplayRequired);
+                    if (!_hasDisplayRequest)
+                    {
+                        notes.Add("PowerSetRequest(Display) err=" + Marshal.GetLastWin32Error());
+                    }
+                }
+
                 _hasSystemRequest = NativeMethods.PowerSetRequest(
                     _handle,
                     NativeMethods.POWER_REQUEST_TYPE.PowerRequestSystemRequired);
@@ -462,8 +502,12 @@ namespace AwayScreenOff
                 }
             }
 
-            uint prev = NativeMethods.SetThreadExecutionState(
-                NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED);
+            uint legacyFlags = NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED;
+            if (requireDisplay)
+            {
+                legacyFlags |= NativeMethods.ES_DISPLAY_REQUIRED;
+            }
+            uint prev = NativeMethods.SetThreadExecutionState(legacyFlags);
             LegacyExecutionStateActive = (prev != 0);
             if (!LegacyExecutionStateActive)
             {
@@ -476,8 +520,12 @@ namespace AwayScreenOff
         public void ReassertLegacy()
         {
             if (_disposed) return;
-            NativeMethods.SetThreadExecutionState(
-                NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED);
+            uint legacyFlags = NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED;
+            if (_requireDisplay)
+            {
+                legacyFlags |= NativeMethods.ES_DISPLAY_REQUIRED;
+            }
+            NativeMethods.SetThreadExecutionState(legacyFlags);
         }
 
         private void ReleaseHandleOnly()
@@ -498,6 +546,13 @@ namespace AwayScreenOff
                         NativeMethods.POWER_REQUEST_TYPE.PowerRequestSystemRequired);
                     _hasSystemRequest = false;
                 }
+                if (_hasDisplayRequest)
+                {
+                    NativeMethods.PowerClearRequest(
+                        _handle,
+                        NativeMethods.POWER_REQUEST_TYPE.PowerRequestDisplayRequired);
+                    _hasDisplayRequest = false;
+                }
                 NativeMethods.CloseHandle(_handle);
                 _handle = IntPtr.Zero;
             }
@@ -507,10 +562,352 @@ namespace AwayScreenOff
         {
             if (_disposed) return;
             _disposed = true;
+            _requireDisplay = false;
 
             ReleaseHandleOnly();
             NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS);
             LegacyExecutionStateActive = false;
+        }
+    }
+
+    internal sealed class BrightnessGuard : IDisposable
+    {
+        private readonly Dictionary<string, byte> _savedLevels = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private bool _dimmed;
+        private bool _restored;
+        private bool _disposed;
+
+        public string DiagnosticNote { get; private set; }
+
+        public static string InspectCurrent()
+        {
+            try
+            {
+                Assembly sm;
+                object scope;
+                if (!TryConnectWmi(out sm, out scope))
+                {
+                    return "unavailable(System.Management)";
+                }
+                Dictionary<string, byte> levels = ReadLevels(sm, scope);
+                if (levels.Count == 0)
+                {
+                    return "unsupported(no_wmi_brightness_instances)";
+                }
+                var parts = new List<string>();
+                foreach (KeyValuePair<string, byte> kv in levels)
+                {
+                    parts.Add(kv.Key + "=" + kv.Value);
+                }
+                return string.Format("instances={0} [{1}]", levels.Count, string.Join(", ", parts.ToArray()));
+            }
+            catch (Exception ex)
+            {
+                return "error(" + FormatError(ex) + ")";
+            }
+        }
+
+        public bool DimToZero()
+        {
+            if (_disposed) return false;
+            if (_dimmed && !_restored) return true;
+
+            _savedLevels.Clear();
+            _restored = false;
+
+            try
+            {
+                Assembly sm;
+                object scope;
+                if (!TryConnectWmi(out sm, out scope))
+                {
+                    DiagnosticNote = "unavailable(System.Management)";
+                    return false;
+                }
+
+                Dictionary<string, byte> current = ReadLevels(sm, scope);
+                foreach (KeyValuePair<string, byte> kv in current)
+                {
+                    _savedLevels[kv.Key] = kv.Value;
+                }
+
+                int applied = SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
+                _dimmed = applied > 0;
+                DiagnosticNote = string.Format("snapshot={0}, dimmed={1}", _savedLevels.Count, applied);
+                return _dimmed;
+            }
+            catch (Exception ex)
+            {
+                DiagnosticNote = "dim_skipped(" + FormatError(ex) + ")";
+                return false;
+            }
+        }
+
+        public void Restore()
+        {
+            if (_disposed || !_dimmed || _restored) return;
+            _restored = true;
+            _dimmed = false;
+
+            try
+            {
+                Assembly sm;
+                object scope;
+                if (!TryConnectWmi(out sm, out scope))
+                {
+                    Logger.Log("Brightness restore skipped: System.Management unavailable.");
+                    return;
+                }
+
+                int restoredCount = RestoreBrightnessForAll(sm, scope, _savedLevels);
+                Logger.Log(string.Format("Brightness restored: snapshot={0}, restored={1}", _savedLevels.Count, restoredCount));
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("Brightness restore failed: " + FormatError(ex));
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            Restore();
+            _disposed = true;
+        }
+
+        private static bool TryConnectWmi(out Assembly sm, out object scope)
+        {
+            sm = Assembly.Load("System.Management, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a");
+            Type scopeType = sm.GetType("System.Management.ManagementScope", true);
+            scope = Activator.CreateInstance(scopeType, new object[] { @"\\.\root\WMI" });
+            scopeType.GetMethod("Connect", Type.EmptyTypes).Invoke(scope, null);
+            return true;
+        }
+
+        private static Dictionary<string, byte> ReadLevels(Assembly sm, object scope)
+        {
+            var result = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            Type searcherType = sm.GetType("System.Management.ManagementObjectSearcher", true);
+            Type queryType = sm.GetType("System.Management.ObjectQuery", true);
+            Type mboType = sm.GetType("System.Management.ManagementBaseObject", true);
+            PropertyInfo itemProp = mboType.GetProperty("Item", new Type[] { typeof(string) });
+
+            object query = Activator.CreateInstance(queryType, new object[] { "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness" });
+            object searcher = Activator.CreateInstance(searcherType, new object[] { scope, query });
+            try
+            {
+                object col = searcherType.GetMethod("Get", Type.EmptyTypes).Invoke(searcher, null);
+                try
+                {
+                    foreach (object obj in (IEnumerable)col)
+                    {
+                        try
+                        {
+                            object nameObj = itemProp.GetValue(obj, new object[] { "InstanceName" });
+                            object valObj = itemProp.GetValue(obj, new object[] { "CurrentBrightness" });
+                            string name = nameObj as string;
+                            if (!string.IsNullOrEmpty(name) && valObj != null)
+                            {
+                                result[name] = Convert.ToByte(valObj);
+                            }
+                        }
+                        finally
+                        {
+                            DisposeSafe(obj);
+                        }
+                    }
+                }
+                finally
+                {
+                    DisposeSafe(col);
+                }
+            }
+            finally
+            {
+                DisposeSafe(searcher);
+            }
+            return result;
+        }
+
+        private static int SetBrightnessForAll(Assembly sm, object scope, Func<string, byte?> targetSelector, uint timeoutSeconds)
+        {
+            return ForEachBrightnessMethod(sm, scope, delegate(object obj, string name, PropertyInfo itemProp, MethodInfo getMethodParams, MethodInfo invokeMethod)
+            {
+                byte? target = targetSelector(name);
+                if (!target.HasValue) return false;
+                return TryInvokeSetBrightness(obj, itemProp, getMethodParams, invokeMethod, timeoutSeconds, target.Value);
+            });
+        }
+
+        private static int RestoreBrightnessForAll(Assembly sm, object scope, Dictionary<string, byte> savedLevels)
+        {
+            return ForEachBrightnessMethod(sm, scope, delegate(object obj, string name, PropertyInfo itemProp, MethodInfo getMethodParams, MethodInfo invokeMethod)
+            {
+                byte saved;
+                if (savedLevels.TryGetValue(name, out saved) &&
+                    TryInvokeSetBrightness(obj, itemProp, getMethodParams, invokeMethod, 0, saved))
+                {
+                    return true;
+                }
+                try
+                {
+                    invokeMethod.Invoke(obj, new object[] { "WmiRevertToPolicyBrightness", null, null });
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            });
+        }
+
+        private static bool TryInvokeSetBrightness(
+            object obj,
+            PropertyInfo itemProp,
+            MethodInfo getMethodParams,
+            MethodInfo invokeMethod,
+            uint timeoutSeconds,
+            byte brightness)
+        {
+            try
+            {
+                object inParams = getMethodParams.Invoke(obj, new object[] { "WmiSetBrightness" });
+                try
+                {
+                    itemProp.SetValue(inParams, timeoutSeconds, new object[] { "Timeout" });
+                    itemProp.SetValue(inParams, brightness, new object[] { "Brightness" });
+                    invokeMethod.Invoke(obj, new object[] { "WmiSetBrightness", inParams, null });
+                    return true;
+                }
+                finally
+                {
+                    DisposeSafe(inParams);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private delegate bool BrightnessMethodVisitor(
+            object obj,
+            string instanceName,
+            PropertyInfo itemProp,
+            MethodInfo getMethodParams,
+            MethodInfo invokeMethod);
+
+        private static int ForEachBrightnessMethod(Assembly sm, object scope, BrightnessMethodVisitor visitor)
+        {
+            Type searcherType = sm.GetType("System.Management.ManagementObjectSearcher", true);
+            Type queryType = sm.GetType("System.Management.ObjectQuery", true);
+            Type moType = sm.GetType("System.Management.ManagementObject", true);
+            Type mboType = sm.GetType("System.Management.ManagementBaseObject", true);
+            Type optionsType = sm.GetType("System.Management.InvokeMethodOptions", true);
+            PropertyInfo itemProp = mboType.GetProperty("Item", new Type[] { typeof(string) });
+            MethodInfo getMethodParams = moType.GetMethod("GetMethodParameters", new Type[] { typeof(string) });
+            MethodInfo invokeMethod = moType.GetMethod("InvokeMethod", new Type[] { typeof(string), mboType, optionsType });
+
+            int count = 0;
+            object query = Activator.CreateInstance(queryType, new object[] { "SELECT * FROM WmiMonitorBrightnessMethods" });
+            object searcher = Activator.CreateInstance(searcherType, new object[] { scope, query });
+            try
+            {
+                object col = searcherType.GetMethod("Get", Type.EmptyTypes).Invoke(searcher, null);
+                try
+                {
+                    foreach (object obj in (IEnumerable)col)
+                    {
+                        try
+                        {
+                            string name = itemProp.GetValue(obj, new object[] { "InstanceName" }) as string ?? "";
+                            if (visitor(obj, name, itemProp, getMethodParams, invokeMethod))
+                            {
+                                count++;
+                            }
+                        }
+                        finally
+                        {
+                            DisposeSafe(obj);
+                        }
+                    }
+                }
+                finally
+                {
+                    DisposeSafe(col);
+                }
+            }
+            finally
+            {
+                DisposeSafe(searcher);
+            }
+            return count;
+        }
+
+        private static string FormatError(Exception ex)
+        {
+            string msg = UnwrapException(ex).Message ?? "";
+            return msg.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        private static Exception UnwrapException(Exception ex)
+        {
+            var tie = ex as TargetInvocationException;
+            return (tie != null && tie.InnerException != null) ? tie.InnerException : ex;
+        }
+
+        private static void DisposeSafe(object obj)
+        {
+            var d = obj as IDisposable;
+            if (d != null)
+            {
+                try { d.Dispose(); } catch { }
+            }
+        }
+    }
+
+    internal sealed class BlackoutForm : Form
+    {
+        public BlackoutForm(Rectangle bounds)
+        {
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Black;
+            TopMost = true;
+            Bounds = bounds;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // WS_EX_TOOLWINDOW (0x80) hides from Alt+Tab; WS_EX_NOACTIVATE (0x08000000) keeps foreground focus undisturbed.
+                cp.ExStyle |= 0x80 | 0x08000000;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        public void EnsureBoundsTopMost(Rectangle bounds)
+        {
+            Bounds = bounds;
+            if (IsHandleCreated)
+            {
+                NativeMethods.SetWindowPos(
+                    Handle,
+                    NativeMethods.HWND_TOPMOST,
+                    bounds.X,
+                    bounds.Y,
+                    bounds.Width,
+                    bounds.Height,
+                    NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+            }
         }
     }
 
@@ -843,10 +1240,16 @@ namespace AwayScreenOff
 
     internal sealed class AwayWatcherForm : Form
     {
+        public const string AwayActiveMutexName = @"Local\AwayScreenOff_AwayActive_Mutex";
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private readonly PowerKeepAlive _keepAlive = new PowerKeepAlive();
         private readonly LidActionGuard _lidGuard = new LidActionGuard();
+        private readonly BrightnessGuard _brightnessGuard = new BrightnessGuard();
         private readonly InputBlocker _inputBlocker = new InputBlocker();
+        private readonly List<BlackoutForm> _blackoutForms = new List<BlackoutForm>();
         private readonly Action _releaseSingleInstanceLock;
+        private readonly bool _hardwareOff;
         private readonly Icon _appIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly NotifyIcon _trayIcon;
@@ -857,6 +1260,7 @@ namespace AwayScreenOff
         private readonly System.Windows.Forms.Timer _desktopWatchTimer;
         private readonly System.Windows.Forms.Timer _exitTimer;
 
+        private Mutex _awayActiveMutex;
         private IntPtr _powerNotifyHandle = IntPtr.Zero;
         private DateTime _graceStartUtc;
         private DateTime _startedUtc;
@@ -866,6 +1270,7 @@ namespace AwayScreenOff
         private bool _suspended;
         private bool _sessionLocked;
         private bool _sessionLockedObserved;
+        private bool _cursorHidden;
         private bool _exiting;
         private int _lastDisplayState = -1;
         private int _nonDefaultDesktopCount;
@@ -889,9 +1294,10 @@ namespace AwayScreenOff
         private static readonly TimeSpan MaxDuration = TimeSpan.FromHours(3);
         public const int LowBatteryPercentThreshold = 30;
 
-        public AwayWatcherForm(Action releaseSingleInstanceLock)
+        public AwayWatcherForm(Action releaseSingleInstanceLock, bool hardwareOff)
         {
             _releaseSingleInstanceLock = releaseSingleInstanceLock;
+            _hardwareOff = hardwareOff;
 
             ShowInTaskbar = false;
             FormBorderStyle = FormBorderStyle.None;
@@ -903,7 +1309,9 @@ namespace AwayScreenOff
             _appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _appIcon ?? SystemIcons.Information;
-            _trayIcon.Text = "息屏保活运行中（键鼠与F键已截断，按电源键或Ctrl+Alt+Del退出）";
+            _trayIcon.Text = hardwareOff
+                ? "息屏保活运行中（硬件息屏，键鼠已截断，按电源键或Ctrl+Alt+Del退出）"
+                : "息屏保活运行中（黑屏保活，键鼠已截断，按Ctrl+Alt+Del退出）";
             _trayIcon.Visible = true;
 
             _trayMenu = new ContextMenuStrip();
@@ -944,6 +1352,7 @@ namespace AwayScreenOff
             };
 
             SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         }
 
         protected override CreateParams CreateParams
@@ -980,36 +1389,164 @@ namespace AwayScreenOff
             AppDomain.CurrentDomain.BaseDirectory,
             "away_active.json");
 
-        private static void WriteAwayActiveMarker(DateTime startedUtc)
+        private static void WriteAwayActiveMarker(DateTime startedUtc, bool hardwareOff)
         {
+            string tmpPath = AwayActiveMarkerPath + ".tmp";
             try
             {
                 int pid = Process.GetCurrentProcess().Id;
+                string mode = hardwareOff ? "hardware-off" : "active-blackout";
                 string json = string.Format(
-                    "{{\"pid\":{0},\"startedUtc\":\"{1:O}\",\"notifyWeChatOnSessionDone\":true}}",
+                    "{{\"pid\":{0},\"startedUtc\":\"{1:O}\",\"notifyWeChatOnSessionDone\":true,\"mode\":\"{2}\"}}",
                     pid,
-                    startedUtc);
-                File.WriteAllText(AwayActiveMarkerPath, json, Encoding.UTF8);
+                    startedUtc,
+                    mode);
+                File.WriteAllText(tmpPath, json, Utf8NoBom);
+                if (!NativeMethods.MoveFileEx(
+                    tmpPath,
+                    AwayActiveMarkerPath,
+                    NativeMethods.MOVEFILE_REPLACE_EXISTING | NativeMethods.MOVEFILE_WRITE_THROUGH))
+                {
+                    if (File.Exists(AwayActiveMarkerPath))
+                    {
+                        File.Delete(AwayActiveMarkerPath);
+                    }
+                    File.Move(tmpPath, AwayActiveMarkerPath);
+                }
             }
             catch (Exception ex)
             {
                 Logger.Log("WriteAwayActiveMarker failed: " + ex.Message);
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch { }
             }
         }
 
         private static void ClearAwayActiveMarker()
         {
+            string tmpPath = AwayActiveMarkerPath + ".tmp";
             try
             {
                 if (File.Exists(AwayActiveMarkerPath))
                 {
                     File.Delete(AwayActiveMarkerPath);
                 }
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
             }
             catch (Exception ex)
             {
                 Logger.Log("ClearAwayActiveMarker failed: " + ex.Message);
             }
+        }
+
+        private void AcquireAwayActiveMutex()
+        {
+            ReleaseAwayActiveMutex();
+            try
+            {
+                bool createdNew;
+                _awayActiveMutex = new Mutex(true, AwayActiveMutexName, out createdNew);
+                Logger.Log("AwayActiveMutex acquired: createdNew=" + createdNew);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("AcquireAwayActiveMutex failed: " + ex.Message);
+            }
+        }
+
+        private void ReleaseAwayActiveMutex()
+        {
+            if (_awayActiveMutex == null) return;
+            try { _awayActiveMutex.ReleaseMutex(); } catch { }
+            try { _awayActiveMutex.Close(); } catch { }
+            _awayActiveMutex = null;
+        }
+
+        private void ShowBlackoutAndHideCursor()
+        {
+            SyncBlackoutForms();
+            if (_blackoutForms.Count > 0 && !_cursorHidden)
+            {
+                Cursor.Hide();
+                _cursorHidden = true;
+            }
+        }
+
+        private void SyncBlackoutForms()
+        {
+            Screen[] screens = Screen.AllScreens;
+            while (_blackoutForms.Count > screens.Length)
+            {
+                int last = _blackoutForms.Count - 1;
+                BlackoutForm extra = _blackoutForms[last];
+                _blackoutForms.RemoveAt(last);
+                DisposeBlackoutForm(extra);
+            }
+            for (int i = 0; i < screens.Length; i++)
+            {
+                Rectangle bounds = screens[i].Bounds;
+                if (i < _blackoutForms.Count)
+                {
+                    BlackoutForm existing = _blackoutForms[i];
+                    if (existing != null && !existing.IsDisposed)
+                    {
+                        existing.EnsureBoundsTopMost(bounds);
+                        continue;
+                    }
+                    _blackoutForms[i] = CreateAndShowBlackoutForm(bounds);
+                }
+                else
+                {
+                    _blackoutForms.Add(CreateAndShowBlackoutForm(bounds));
+                }
+            }
+        }
+
+        private static BlackoutForm CreateAndShowBlackoutForm(Rectangle bounds)
+        {
+            var form = new BlackoutForm(bounds);
+            form.Show();
+            form.EnsureBoundsTopMost(bounds);
+            return form;
+        }
+
+        private void HideBlackoutAndRestoreCursor()
+        {
+            if (_cursorHidden)
+            {
+                try { Cursor.Show(); } catch { }
+                _cursorHidden = false;
+            }
+            for (int i = 0; i < _blackoutForms.Count; i++)
+            {
+                DisposeBlackoutForm(_blackoutForms[i]);
+            }
+            _blackoutForms.Clear();
+        }
+
+        private static void DisposeBlackoutForm(BlackoutForm form)
+        {
+            if (form == null || form.IsDisposed) return;
+            try { form.Close(); } catch { }
+            try { form.Dispose(); } catch { }
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            RunOnUiThread(delegate
+            {
+                if (!_hardwareOff && _awayActive && !_exiting && !_suspended && !_sessionLocked)
+                {
+                    Logger.Log("DisplaySettingsChanged detected; syncing blackout forms.");
+                    SyncBlackoutForms();
+                }
+            });
         }
 
         public void BeginAwaySequence()
@@ -1111,11 +1648,15 @@ namespace AwayScreenOff
                 Logger.Log("Session is already locked at away entry; skipping InputBlocker hooks.");
             }
 
-            _keepAlive.Activate("AwayScreenOff keeping agent and downloads awake while screen is off");
+            _keepAlive.Activate(
+                "AwayScreenOff keeping agent and downloads awake while screen is off",
+                !_hardwareOff);
             Logger.Log(string.Format(
-                "PowerKeepAlive: system={0}, execution={1}, legacy={2}, note={3}",
+                "PowerKeepAlive: mode={0}, system={1}, execution={2}, display={3}, legacy={4}, note={5}",
+                _hardwareOff ? "hardware-off" : "active-blackout",
                 _keepAlive.SystemRequestActive,
                 _keepAlive.ExecutionRequestActive,
+                _keepAlive.DisplayRequestActive,
                 _keepAlive.LegacyExecutionStateActive,
                 _keepAlive.DiagnosticNote));
 
@@ -1125,17 +1666,34 @@ namespace AwayScreenOff
             _nonDefaultDesktopCount = 0;
             _lockedSettleReOffCount = 0;
 
-            WriteAwayActiveMarker(_startedUtc);
+            AcquireAwayActiveMutex();
+            WriteAwayActiveMarker(_startedUtc, _hardwareOff);
 
             _batteryTimer.Start();
             _maxDurationTimer.Start();
             _desktopWatchTimer.Start();
 
-            // Execute monitor off strictly LAST after all guards, hooks, radios and timers are ready.
-            TurnOffDisplaySync();
+            if (_hardwareOff)
+            {
+                // Execute monitor off strictly LAST after all guards, hooks, radios and timers are ready.
+                TurnOffDisplaySync();
 
-            // Fallback check in case display didn't turn off or bounced back on during Modern Standby transition.
-            ScheduleKeepScreenOff(1500);
+                // Fallback check in case display didn't turn off or bounced back on during Modern Standby transition.
+                ScheduleKeepScreenOff(1500);
+            }
+            else if (!alreadyLocked)
+            {
+                ShowBlackoutAndHideCursor();
+                _brightnessGuard.DimToZero();
+                Logger.Log(string.Format(
+                    "ActiveBlackout engaged: screens={0}, brightness={1}",
+                    _blackoutForms.Count,
+                    _brightnessGuard.DiagnosticNote ?? "none"));
+            }
+            else
+            {
+                Logger.Log("ActiveBlackout UI/brightness dim skipped because session is already locked.");
+            }
         }
 
         private bool IsInLockedSettleWindow()
@@ -1168,21 +1726,29 @@ namespace AwayScreenOff
                 _sessionLockedObserved = true;
                 _nonDefaultDesktopCount = 0;
                 _inputBlocker.Uninstall();
+                if (!_hardwareOff)
+                {
+                    HideBlackoutAndRestoreCursor();
+                    _brightnessGuard.Restore();
+                }
                 try
                 {
                     _trayIcon.Text = "息屏保活运行中（已锁屏保活，解锁后自动恢复）";
                 }
                 catch { }
-                Logger.Log("Session locked (" + source + "); releasing LL hooks while keeping power/lid guards and screen-off active.");
+                Logger.Log("Session locked (" + source + "); releasing LL hooks while keeping power/lid guards active.");
             }
 
-            // Re-check display state shortly after lock because SessionLock/Modern Standby often lights up the lock screen.
-            ScheduleKeepScreenOff(500);
+            if (_hardwareOff)
+            {
+                // Re-check display state shortly after lock because SessionLock/Modern Standby often lights up the lock screen.
+                ScheduleKeepScreenOff(500);
+            }
         }
 
         private void ScheduleKeepScreenOff(int delayMs)
         {
-            if (!_awayActive || _exiting || _suspended) return;
+            if (!_hardwareOff || !_awayActive || _exiting || _suspended) return;
             _keepScreenOffTimer.Stop();
             _keepScreenOffTimer.Interval = delayMs;
             _keepScreenOffTimer.Start();
@@ -1191,7 +1757,7 @@ namespace AwayScreenOff
         private void OnKeepScreenOffTick(object sender, EventArgs e)
         {
             _keepScreenOffTimer.Stop();
-            if (!_awayActive || _exiting || _suspended) return;
+            if (!_hardwareOff || !_awayActive || _exiting || _suspended) return;
 
             if (!_sessionLocked)
             {
@@ -1306,6 +1872,26 @@ namespace AwayScreenOff
             }
         }
 
+        private void CleanupGuardsAndMarkers(bool releaseSingleInstanceLock)
+        {
+            _graceTimer.Stop();
+            _batteryTimer.Stop();
+            _maxDurationTimer.Stop();
+            _keepScreenOffTimer.Stop();
+            _desktopWatchTimer.Stop();
+            HideBlackoutAndRestoreCursor();
+            _brightnessGuard.Restore();
+            _inputBlocker.Uninstall();
+            _keepAlive.Dispose();
+            _lidGuard.Restore();
+            ClearAwayActiveMarker();
+            ReleaseAwayActiveMutex();
+            if (releaseSingleInstanceLock)
+            {
+                ReleaseSingleInstanceLockSafe();
+            }
+        }
+
         private void ExitSafelyWhileLocked(string logReason)
         {
             if (_exiting) return;
@@ -1317,16 +1903,7 @@ namespace AwayScreenOff
                 _inputBlocker.BlockedKeyboardCount,
                 _inputBlocker.BlockedMouseCount));
 
-            _graceTimer.Stop();
-            _batteryTimer.Stop();
-            _maxDurationTimer.Stop();
-            _keepScreenOffTimer.Stop();
-            _desktopWatchTimer.Stop();
-            _inputBlocker.Uninstall();
-            _keepAlive.Dispose();
-            _lidGuard.Restore();
-            ClearAwayActiveMarker();
-            ReleaseSingleInstanceLockSafe();
+            CleanupGuardsAndMarkers(true);
 
             try { NativeMethods.LockWorkStation(); } catch { }
 
@@ -1392,16 +1969,7 @@ namespace AwayScreenOff
             long kbBlocked = _inputBlocker.BlockedKeyboardCount;
             long mouseBlocked = _inputBlocker.BlockedMouseCount;
 
-            _graceTimer.Stop();
-            _batteryTimer.Stop();
-            _maxDurationTimer.Stop();
-            _keepScreenOffTimer.Stop();
-            _desktopWatchTimer.Stop();
-            _inputBlocker.Uninstall();
-            _keepAlive.Dispose();
-            _lidGuard.Restore();
-            ClearAwayActiveMarker();
-            ReleaseSingleInstanceLockSafe();
+            CleanupGuardsAndMarkers(true);
 
             TimeSpan elapsed = _startedUtc == DateTime.MinValue
                 ? TimeSpan.Zero
@@ -1474,17 +2042,9 @@ namespace AwayScreenOff
                         _awayActive = false;
                         long kbBlocked = _inputBlocker.BlockedKeyboardCount;
                         long mouseBlocked = _inputBlocker.BlockedMouseCount;
-                        _graceTimer.Stop();
-                        _batteryTimer.Stop();
-                        _maxDurationTimer.Stop();
-                        _keepScreenOffTimer.Stop();
-                        _desktopWatchTimer.Stop();
-                        _inputBlocker.Uninstall();
-                        _keepAlive.Dispose();
-                        _lidGuard.Restore();
-                        ClearAwayActiveMarker();
+                        CleanupGuardsAndMarkers(false);
                         Logger.Log(string.Format(
-                            "PBT_APMSUSPEND received (power button / sleep). Input hooks released and lid restored (blockedKb={0}, blockedMouse={1}).",
+                            "PBT_APMSUSPEND received (power button / sleep). Blackout, brightness, hooks, mutex and lid restored (blockedKb={0}, blockedMouse={1}).",
                             kbBlocked,
                             mouseBlocked));
                     }
@@ -1508,7 +2068,7 @@ namespace AwayScreenOff
                         {
                             _lastDisplayState = unchecked((int)setting.Data);
                             Logger.Log("Console display state changed -> " + _lastDisplayState + " (0=Off,1=On,2=Dim)");
-                            if (_awayActive && !_exiting && !_suspended && _lastDisplayState != 0)
+                            if (_hardwareOff && _awayActive && !_exiting && !_suspended && _lastDisplayState != 0)
                             {
                                 ScheduleKeepScreenOff(GetDisplayReOffDelayMs());
                             }
@@ -1524,8 +2084,11 @@ namespace AwayScreenOff
         {
             if (disposing)
             {
-                ClearAwayActiveMarker();
+                _awayActive = false;
                 SystemEvents.SessionSwitch -= OnSessionSwitch;
+                SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+                CleanupGuardsAndMarkers(false);
+                _brightnessGuard.Dispose();
                 _inputBlocker.Dispose();
                 _keepAlive.Dispose();
                 _lidGuard.Dispose();
@@ -1583,7 +2146,7 @@ namespace AwayScreenOff
                         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"),
                         message,
                         Environment.NewLine);
-                    File.AppendAllText(LogPath, line, Encoding.UTF8);
+                    File.AppendAllText(LogPath, line, new UTF8Encoding(false));
                 }
             }
             catch { }
@@ -1597,11 +2160,25 @@ namespace AwayScreenOff
         {
             try
             {
-                if (args != null && args.Length > 0 && string.Equals(args[0], "--check", StringComparison.OrdinalIgnoreCase))
+                bool checkMode = false;
+                bool restoreLidMode = false;
+                bool hardwareOff = false;
+                if (args != null)
+                {
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        string a = args[i];
+                        if (string.Equals(a, "--check", StringComparison.OrdinalIgnoreCase)) checkMode = true;
+                        else if (string.Equals(a, "--restore-lid", StringComparison.OrdinalIgnoreCase)) restoreLidMode = true;
+                        else if (string.Equals(a, "--hardware-off", StringComparison.OrdinalIgnoreCase)) hardwareOff = true;
+                    }
+                }
+
+                if (checkMode)
                 {
                     return RunSelfCheck();
                 }
-                if (args != null && args.Length > 0 && string.Equals(args[0], "--restore-lid", StringComparison.OrdinalIgnoreCase))
+                if (restoreLidMode)
                 {
                     Logger.Log("Manual --restore-lid: " + LidActionGuard.RestoreFromBackupFileIfPresent());
                     return 0;
@@ -1632,7 +2209,7 @@ namespace AwayScreenOff
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
 
-                    using (var form = new AwayWatcherForm(releaseMutexOnce))
+                    using (var form = new AwayWatcherForm(releaseMutexOnce, hardwareOff))
                     {
                         form.BeginAwaySequence();
                         Application.Run(form);
@@ -1652,6 +2229,21 @@ namespace AwayScreenOff
             }
         }
 
+        private static bool IsMutexHeld(string name)
+        {
+            try
+            {
+                using (Mutex existing = Mutex.OpenExisting(name))
+                {
+                    return existing != null;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static int RunSelfCheck()
         {
             string checkPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selfcheck.log");
@@ -1665,19 +2257,24 @@ namespace AwayScreenOff
                 {
                     lines.Add("mutex=" + createdNew);
                 }
+                lines.Add("away_active_mutex_held=" + IsMutexHeld(AwayWatcherForm.AwayActiveMutexName));
 
                 lines.Add("radios=" + BluetoothHelper.InspectRadios());
 
                 using (var ka = new PowerKeepAlive())
                 {
-                    ka.Activate("AwayScreenOff self-check");
+                    ka.Activate("AwayScreenOff self-check", true);
                     lines.Add(string.Format(
-                        "power_keep_alive: system={0}, execution={1}, legacy={2}, note={3}",
+                        "power_keep_alive: system={0}, execution={1}, display={2}, legacy={3}, note={4}",
                         ka.SystemRequestActive,
                         ka.ExecutionRequestActive,
+                        ka.DisplayRequestActive,
                         ka.LegacyExecutionStateActive,
                         ka.DiagnosticNote));
                 }
+
+                lines.Add("brightness=" + BrightnessGuard.InspectCurrent());
+                lines.Add("screens=" + Screen.AllScreens.Length);
 
                 PowerStatus ps = SystemInformation.PowerStatus;
                 lines.Add(string.Format(
@@ -1708,14 +2305,16 @@ namespace AwayScreenOff
                         ib.DiagnosticNote));
                 }
 
-                lines.Add(string.Format("policy=max_duration_hours=3, low_battery_cutoff_lt={0}%", AwayWatcherForm.LowBatteryPercentThreshold));
+                lines.Add(string.Format(
+                    "policy=default_mode=active_blackout, legacy_flag=--hardware-off, max_duration_hours=3, low_battery_cutoff_lt={0}%",
+                    AwayWatcherForm.LowBatteryPercentThreshold));
             }
             catch (Exception ex)
             {
                 lines.Add("exception=" + ex.ToString());
             }
 
-            File.WriteAllLines(checkPath, lines.ToArray(), Encoding.UTF8);
+            File.WriteAllLines(checkPath, lines.ToArray(), new UTF8Encoding(false));
             return 0;
         }
     }
