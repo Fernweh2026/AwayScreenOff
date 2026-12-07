@@ -30,6 +30,16 @@ namespace AwayScreenOff
 
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
+        public const int VK_ESCAPE = 0x1B;
+        public const int WM_MOUSEMOVE = 0x0200;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_MBUTTONDOWN = 0x0207;
+        public const int WM_MOUSEWHEEL = 0x020A;
 
         public const uint DESKTOP_READOBJECTS = 0x0001;
         public const int UOI_NAME = 2;
@@ -227,10 +237,25 @@ namespace AwayScreenOff
         private IntPtr _mouseHook = IntPtr.Zero;
         private NativeMethods.LowLevelHookProc _keyboardProc;
         private NativeMethods.LowLevelHookProc _mouseProc;
-        private Action _onBlockedInput;
+        private Action<int> _onWakeHint;
+        private Action _onTripleEscExit;
         private bool _blocking;
+        private bool _escDown;
+        private int _escPressCount;
+        private int _escWindowStartTick;
+        private int _lastWakeTick;
+        private bool _hasMousePos;
+        private int _lastMouseX;
+        private int _lastMouseY;
+        private int _mouseAccumDist;
+        private int _mouseDistWindowTick;
         private long _blockedKeyboardCount;
         private long _blockedMouseCount;
+
+        private const int EscSequenceWindowMs = 2500;
+        private const int WakeNotifyThrottleMs = 150;
+        private const int MouseWakeDistanceThresholdPx = 60;
+        private const int MouseDistanceWindowMs = 1500;
 
         public bool IsKeyboardHooked { get { return _keyboardHook != IntPtr.Zero; } }
         public bool IsMouseHooked { get { return _mouseHook != IntPtr.Zero; } }
@@ -239,10 +264,18 @@ namespace AwayScreenOff
         public long BlockedMouseCount { get { return Interlocked.Read(ref _blockedMouseCount); } }
         public string DiagnosticNote { get; private set; }
 
-        public bool Install(Action onBlockedInput)
+        public bool Install(Action<int> onWakeHint, Action onTripleEscExit)
         {
             Uninstall();
-            _onBlockedInput = onBlockedInput;
+            _onWakeHint = onWakeHint;
+            _onTripleEscExit = onTripleEscExit;
+            _escDown = false;
+            _escPressCount = 0;
+            _escWindowStartTick = 0;
+            _lastWakeTick = 0;
+            _hasMousePos = false;
+            _mouseAccumDist = 0;
+            _mouseDistWindowTick = 0;
             _blockedKeyboardCount = 0;
             _blockedMouseCount = 0;
             _blocking = true;
@@ -284,7 +317,10 @@ namespace AwayScreenOff
         public void Uninstall()
         {
             _blocking = false;
-            _onBlockedInput = null;
+            _onWakeHint = null;
+            _onTripleEscExit = null;
+            _escDown = false;
+            _escPressCount = 0;
 
             if (_keyboardHook != IntPtr.Zero)
             {
@@ -305,7 +341,47 @@ namespace AwayScreenOff
             if (nCode >= 0 && _blocking)
             {
                 Interlocked.Increment(ref _blockedKeyboardCount);
-                NotifyBlockedInput();
+                int msg = wParam.ToInt32();
+                int vkCode = lParam != IntPtr.Zero ? Marshal.ReadInt32(lParam) : 0;
+
+                if (vkCode == NativeMethods.VK_ESCAPE)
+                {
+                    if (msg == NativeMethods.WM_KEYUP || msg == NativeMethods.WM_SYSKEYUP)
+                    {
+                        _escDown = false;
+                    }
+                    else if ((msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN) && !_escDown)
+                    {
+                        _escDown = true;
+                        int now = Environment.TickCount;
+                        if (_escPressCount == 0 || unchecked((uint)now - (uint)_escWindowStartTick) > EscSequenceWindowMs)
+                        {
+                            _escPressCount = 1;
+                            _escWindowStartTick = now;
+                        }
+                        else
+                        {
+                            _escPressCount++;
+                        }
+
+                        if (_escPressCount >= 3)
+                        {
+                            _escPressCount = 0;
+                            NotifyWakeHint(3, true);
+                            NotifyTripleEscExit();
+                        }
+                        else
+                        {
+                            NotifyWakeHint(_escPressCount, true);
+                        }
+                    }
+                }
+                else if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN)
+                {
+                    _escPressCount = 0;
+                    NotifyWakeHint(0, true);
+                }
+
                 return new IntPtr(1);
             }
             return NativeMethods.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
@@ -316,15 +392,72 @@ namespace AwayScreenOff
             if (nCode >= 0 && _blocking)
             {
                 Interlocked.Increment(ref _blockedMouseCount);
-                NotifyBlockedInput();
+                int msg = wParam.ToInt32();
+                if (msg == NativeMethods.WM_LBUTTONDOWN ||
+                    msg == NativeMethods.WM_RBUTTONDOWN ||
+                    msg == NativeMethods.WM_MBUTTONDOWN ||
+                    msg == NativeMethods.WM_MOUSEWHEEL)
+                {
+                    NotifyWakeHint(GetCurrentEscCountIfFresh(), false);
+                }
+                else if (msg == NativeMethods.WM_MOUSEMOVE && lParam != IntPtr.Zero)
+                {
+                    int x = Marshal.ReadInt32(lParam, 0);
+                    int y = Marshal.ReadInt32(lParam, 4);
+                    int now = Environment.TickCount;
+                    if (!_hasMousePos || unchecked((uint)now - (uint)_mouseDistWindowTick) > MouseDistanceWindowMs)
+                    {
+                        _hasMousePos = true;
+                        _lastMouseX = x;
+                        _lastMouseY = y;
+                        _mouseAccumDist = 0;
+                        _mouseDistWindowTick = now;
+                    }
+                    else
+                    {
+                        int dx = Math.Abs(x - _lastMouseX);
+                        int dy = Math.Abs(y - _lastMouseY);
+                        _lastMouseX = x;
+                        _lastMouseY = y;
+                        _mouseAccumDist += dx + dy;
+                        if (_mouseAccumDist >= MouseWakeDistanceThresholdPx)
+                        {
+                            _mouseAccumDist = 0;
+                            _mouseDistWindowTick = now;
+                            NotifyWakeHint(GetCurrentEscCountIfFresh(), false);
+                        }
+                    }
+                }
                 return new IntPtr(1);
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
-        private void NotifyBlockedInput()
+        private int GetCurrentEscCountIfFresh()
         {
-            Action cb = _onBlockedInput;
+            if (_escPressCount <= 0) return 0;
+            int now = Environment.TickCount;
+            return unchecked((uint)now - (uint)_escWindowStartTick) <= EscSequenceWindowMs ? _escPressCount : 0;
+        }
+
+        private void NotifyWakeHint(int escCount, bool force)
+        {
+            int now = Environment.TickCount;
+            if (!force && unchecked((uint)now - (uint)_lastWakeTick) < WakeNotifyThrottleMs)
+            {
+                return;
+            }
+            _lastWakeTick = now;
+            Action<int> cb = _onWakeHint;
+            if (cb != null)
+            {
+                try { cb(escCount); } catch { }
+            }
+        }
+
+        private void NotifyTripleEscExit()
+        {
+            Action cb = _onTripleEscExit;
             if (cb != null)
             {
                 try { cb(); } catch { }
@@ -572,6 +705,7 @@ namespace AwayScreenOff
 
     internal sealed class BrightnessGuard : IDisposable
     {
+        private readonly object _sync = new object();
         private readonly Dictionary<string, byte> _savedLevels = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private bool _dimmed;
         private bool _restored;
@@ -609,62 +743,108 @@ namespace AwayScreenOff
 
         public bool DimToZero()
         {
-            if (_disposed) return false;
-            if (_dimmed && !_restored) return true;
-
-            _savedLevels.Clear();
-            _restored = false;
-
-            try
+            lock (_sync)
             {
-                Assembly sm;
-                object scope;
-                if (!TryConnectWmi(out sm, out scope))
+                if (_disposed) return false;
+                if (_dimmed && !_restored) return true;
+
+                _savedLevels.Clear();
+                _restored = false;
+
+                try
                 {
-                    DiagnosticNote = "unavailable(System.Management)";
+                    Assembly sm;
+                    object scope;
+                    if (!TryConnectWmi(out sm, out scope))
+                    {
+                        DiagnosticNote = "unavailable(System.Management)";
+                        return false;
+                    }
+
+                    Dictionary<string, byte> current = ReadLevels(sm, scope);
+                    foreach (KeyValuePair<string, byte> kv in current)
+                    {
+                        _savedLevels[kv.Key] = kv.Value;
+                    }
+
+                    int applied = SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
+                    _dimmed = applied > 0;
+                    DiagnosticNote = string.Format("snapshot={0}, dimmed={1}", _savedLevels.Count, applied);
+                    return _dimmed;
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticNote = "dim_skipped(" + FormatError(ex) + ")";
                     return false;
                 }
-
-                Dictionary<string, byte> current = ReadLevels(sm, scope);
-                foreach (KeyValuePair<string, byte> kv in current)
-                {
-                    _savedLevels[kv.Key] = kv.Value;
-                }
-
-                int applied = SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
-                _dimmed = applied > 0;
-                DiagnosticNote = string.Format("snapshot={0}, dimmed={1}", _savedLevels.Count, applied);
-                return _dimmed;
             }
-            catch (Exception ex)
+        }
+
+        public void PulseWakeLevel(byte minLevel)
+        {
+            lock (_sync)
             {
-                DiagnosticNote = "dim_skipped(" + FormatError(ex) + ")";
-                return false;
+                if (_disposed || !_dimmed || _restored) return;
+                try
+                {
+                    Assembly sm;
+                    object scope;
+                    if (!TryConnectWmi(out sm, out scope)) return;
+                    SetBrightnessForAll(sm, scope, delegate(string instanceName)
+                    {
+                        byte saved;
+                        if (_savedLevels.TryGetValue(instanceName, out saved) && saved > minLevel)
+                        {
+                            return saved;
+                        }
+                        return minLevel;
+                    }, 1);
+                }
+                catch { }
+            }
+        }
+
+        public void ReDimToZero()
+        {
+            lock (_sync)
+            {
+                if (_disposed || !_dimmed || _restored) return;
+                try
+                {
+                    Assembly sm;
+                    object scope;
+                    if (!TryConnectWmi(out sm, out scope)) return;
+                    SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
+                }
+                catch { }
             }
         }
 
         public void Restore()
         {
-            if (_disposed || !_dimmed || _restored) return;
-            _restored = true;
-            _dimmed = false;
-
-            try
+            lock (_sync)
             {
-                Assembly sm;
-                object scope;
-                if (!TryConnectWmi(out sm, out scope))
+                if (_disposed || !_dimmed || _restored) return;
+                _restored = true;
+                _dimmed = false;
+
+                try
                 {
-                    Logger.Log("Brightness restore skipped: System.Management unavailable.");
-                    return;
-                }
+                    Assembly sm;
+                    object scope;
+                    if (!TryConnectWmi(out sm, out scope))
+                    {
+                        Logger.Log("Brightness restore skipped: System.Management unavailable.");
+                        return;
+                    }
 
-                int restoredCount = RestoreBrightnessForAll(sm, scope, _savedLevels);
-                Logger.Log(string.Format("Brightness restored: snapshot={0}, restored={1}", _savedLevels.Count, restoredCount));
-            }
-            catch (Exception ex)
-            {
-                Logger.Log("Brightness restore failed: " + FormatError(ex));
+                    int restoredCount = RestoreBrightnessForAll(sm, scope, _savedLevels);
+                    Logger.Log(string.Format("Brightness restored: snapshot={0}, restored={1}", _savedLevels.Count, restoredCount));
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("Brightness restore failed: " + FormatError(ex));
+                }
             }
         }
 
@@ -868,14 +1048,111 @@ namespace AwayScreenOff
 
     internal sealed class BlackoutForm : Form
     {
-        public BlackoutForm(Rectangle bounds)
+        private readonly bool _isPrimary;
+        private Label _cornerLabel;
+        private Panel _hudPanel;
+        private Label _hudTitleLabel;
+        private Label _hudBodyLabel;
+        private Label _hudExitLabel;
+
+        public BlackoutForm(Rectangle bounds, bool isPrimary)
         {
+            _isPrimary = isPrimary;
             ShowInTaskbar = false;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.Black;
             TopMost = true;
             Bounds = bounds;
+
+            if (_isPrimary)
+            {
+                InitializeStatusOverlay();
+            }
+        }
+
+        private void InitializeStatusOverlay()
+        {
+            _cornerLabel = new Label();
+            _cornerLabel.AutoSize = true;
+            _cornerLabel.BackColor = Color.Black;
+            _cornerLabel.ForeColor = Color.FromArgb(52, 52, 52);
+            _cornerLabel.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);
+            _cornerLabel.Text = "● 息屏保活运行中 · 轻触键鼠查看状态 / 连按 3 次 Esc 退出";
+            _cornerLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            Controls.Add(_cornerLabel);
+
+            _hudPanel = new Panel();
+            _hudPanel.Size = new System.Drawing.Size(520, 152);
+            _hudPanel.BackColor = Color.FromArgb(18, 22, 30);
+            _hudPanel.Visible = false;
+            _hudPanel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Color.FromArgb(64, 76, 98), 1))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, _hudPanel.Width - 1, _hudPanel.Height - 1);
+                }
+            };
+
+            _hudTitleLabel = new Label();
+            _hudTitleLabel.AutoSize = false;
+            _hudTitleLabel.Bounds = new Rectangle(24, 18, 472, 28);
+            _hudTitleLabel.ForeColor = Color.FromArgb(94, 234, 212);
+            _hudTitleLabel.Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
+            _hudTitleLabel.Text = "● 息屏保活运行中";
+            _hudPanel.Controls.Add(_hudTitleLabel);
+
+            _hudBodyLabel = new Label();
+            _hudBodyLabel.AutoSize = false;
+            _hudBodyLabel.Bounds = new Rectangle(24, 52, 472, 44);
+            _hudBodyLabel.ForeColor = Color.FromArgb(209, 213, 219);
+            _hudBodyLabel.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+            _hudBodyLabel.Text = "系统保持活跃不休眠 · Antigravity / DSH 后台正常运行中\n提示：黑屏期间未锁屏，指纹无法直接唤醒";
+            _hudPanel.Controls.Add(_hudBodyLabel);
+
+            _hudExitLabel = new Label();
+            _hudExitLabel.AutoSize = false;
+            _hudExitLabel.Bounds = new Rectangle(24, 102, 472, 30);
+            _hudExitLabel.ForeColor = Color.FromArgb(250, 204, 21);
+            _hudExitLabel.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
+            _hudExitLabel.Text = "退出方式：连按 3 次 Esc（0/3）或按 Ctrl + Alt + Del";
+            _hudPanel.Controls.Add(_hudExitLabel);
+
+            Controls.Add(_hudPanel);
+            LayoutOverlay();
+        }
+
+        private void LayoutOverlay()
+        {
+            if (!_isPrimary) return;
+            if (_cornerLabel != null)
+            {
+                _cornerLabel.Location = new System.Drawing.Point(
+                    Math.Max(16, ClientSize.Width - _cornerLabel.Width - 20),
+                    Math.Max(16, ClientSize.Height - _cornerLabel.Height - 16));
+            }
+            if (_hudPanel != null)
+            {
+                _hudPanel.Location = new System.Drawing.Point(
+                    Math.Max(12, (ClientSize.Width - _hudPanel.Width) / 2),
+                    Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
+            }
+        }
+
+        public void ShowHud(string elapsedText, int escCount)
+        {
+            if (!_isPrimary || _hudPanel == null || IsDisposed) return;
+            LayoutOverlay();
+            _hudTitleLabel.Text = string.Format("● 息屏保活运行中（已持续 {0}）", elapsedText);
+            _hudExitLabel.Text = string.Format("退出方式：连按 3 次 Esc（{0}/3）或按 Ctrl + Alt + Del", escCount);
+            _hudPanel.Visible = true;
+            _hudPanel.BringToFront();
+        }
+
+        public void HideHud()
+        {
+            if (!_isPrimary || _hudPanel == null || IsDisposed) return;
+            _hudPanel.Visible = false;
         }
 
         protected override CreateParams CreateParams
@@ -897,6 +1174,7 @@ namespace AwayScreenOff
         public void EnsureBoundsTopMost(Rectangle bounds)
         {
             Bounds = bounds;
+            LayoutOverlay();
             if (IsHandleCreated)
             {
                 NativeMethods.SetWindowPos(
@@ -1258,6 +1536,7 @@ namespace AwayScreenOff
         private readonly System.Windows.Forms.Timer _maxDurationTimer;
         private readonly System.Windows.Forms.Timer _keepScreenOffTimer;
         private readonly System.Windows.Forms.Timer _desktopWatchTimer;
+        private readonly System.Windows.Forms.Timer _hudTimer;
         private readonly System.Windows.Forms.Timer _exitTimer;
 
         private Mutex _awayActiveMutex;
@@ -1271,6 +1550,7 @@ namespace AwayScreenOff
         private bool _sessionLocked;
         private bool _sessionLockedObserved;
         private bool _cursorHidden;
+        private bool _hudAwake;
         private bool _exiting;
         private int _lastDisplayState = -1;
         private int _nonDefaultDesktopCount;
@@ -1283,6 +1563,7 @@ namespace AwayScreenOff
         private const int MaxGraceWaitMs = 6000;
         private const int BatteryPollIntervalMs = 30000;
         private const int DesktopWatchIntervalMs = 400;
+        private const int HudRevealDurationMs = 5000;
         private const int MonitorReOffDebounceMs = 250;
         private const int LockedSettleReOffDebounceMs = 400;
         private const int LockedIdleReOffDelayMs = 12000;
@@ -1310,8 +1591,8 @@ namespace AwayScreenOff
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _appIcon ?? SystemIcons.Information;
             _trayIcon.Text = hardwareOff
-                ? "息屏保活运行中（硬件息屏，键鼠已截断，按电源键或Ctrl+Alt+Del退出）"
-                : "息屏保活运行中（黑屏保活，键鼠已截断，按Ctrl+Alt+Del退出）";
+                ? "息屏保活运行中（硬件息屏，连按3次Esc或Ctrl+Alt+Del退出）"
+                : "息屏保活运行中（黑屏保活，连按3次Esc或Ctrl+Alt+Del退出）";
             _trayIcon.Visible = true;
 
             _trayMenu = new ContextMenuStrip();
@@ -1342,6 +1623,10 @@ namespace AwayScreenOff
             _desktopWatchTimer = new System.Windows.Forms.Timer();
             _desktopWatchTimer.Interval = DesktopWatchIntervalMs;
             _desktopWatchTimer.Tick += OnDesktopWatchTick;
+
+            _hudTimer = new System.Windows.Forms.Timer();
+            _hudTimer.Interval = HudRevealDurationMs;
+            _hudTimer.Tick += OnHudTimerTick;
 
             _exitTimer = new System.Windows.Forms.Timer();
             _exitTimer.Interval = 5500;
@@ -1491,6 +1776,7 @@ namespace AwayScreenOff
             for (int i = 0; i < screens.Length; i++)
             {
                 Rectangle bounds = screens[i].Bounds;
+                bool isPrimary = screens[i].Primary || i == 0;
                 if (i < _blackoutForms.Count)
                 {
                     BlackoutForm existing = _blackoutForms[i];
@@ -1499,25 +1785,87 @@ namespace AwayScreenOff
                         existing.EnsureBoundsTopMost(bounds);
                         continue;
                     }
-                    _blackoutForms[i] = CreateAndShowBlackoutForm(bounds);
+                    _blackoutForms[i] = CreateAndShowBlackoutForm(bounds, isPrimary);
                 }
                 else
                 {
-                    _blackoutForms.Add(CreateAndShowBlackoutForm(bounds));
+                    _blackoutForms.Add(CreateAndShowBlackoutForm(bounds, isPrimary));
                 }
             }
         }
 
-        private static BlackoutForm CreateAndShowBlackoutForm(Rectangle bounds)
+        private static BlackoutForm CreateAndShowBlackoutForm(Rectangle bounds, bool isPrimary)
         {
-            var form = new BlackoutForm(bounds);
+            var form = new BlackoutForm(bounds, isPrimary);
             form.Show();
             form.EnsureBoundsTopMost(bounds);
             return form;
         }
 
+        private void OnWakeHint(int escCount)
+        {
+            RunOnUiThread(delegate
+            {
+                if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked) return;
+                TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - _startedUtc;
+                string elapsedText = FormatDuration(elapsed);
+                for (int i = 0; i < _blackoutForms.Count; i++)
+                {
+                    _blackoutForms[i].ShowHud(elapsedText, escCount);
+                }
+                _hudTimer.Stop();
+                _hudTimer.Start();
+
+                if (!_hudAwake)
+                {
+                    _hudAwake = true;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        _brightnessGuard.PulseWakeLevel(22);
+                    });
+                }
+            });
+        }
+
+        private void OnHudTimerTick(object sender, EventArgs e)
+        {
+            _hudTimer.Stop();
+            HideHudAndReDim();
+        }
+
+        private void HideHudAndReDim()
+        {
+            for (int i = 0; i < _blackoutForms.Count; i++)
+            {
+                _blackoutForms[i].HideHud();
+            }
+            if (_hudAwake)
+            {
+                _hudAwake = false;
+                if (!_hardwareOff && _awayActive && !_exiting && !_suspended && !_sessionLocked)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        _brightnessGuard.ReDimToZero();
+                    });
+                }
+            }
+        }
+
+        private void OnTripleEscExit()
+        {
+            RunOnUiThread(delegate
+            {
+                if (_exiting || _suspended) return;
+                Logger.Log("Triple-Esc exit sequence detected; restoring desktop.");
+                FinishAndRestore("检测到连按 3 次 Esc，已退出息屏保活并恢复正常睡眠与合盖休眠。");
+            });
+        }
+
         private void HideBlackoutAndRestoreCursor()
         {
+            _hudTimer.Stop();
+            _hudAwake = false;
             if (_cursorHidden)
             {
                 try { Cursor.Show(); } catch { }
@@ -1623,7 +1971,7 @@ namespace AwayScreenOff
             bool alreadyLocked = DesktopHelper.IsSessionLocked();
             if (!alreadyLocked)
             {
-                bool hooksOk = _inputBlocker.Install(null);
+                bool hooksOk = _inputBlocker.Install(OnWakeHint, OnTripleEscExit);
                 Logger.Log(string.Format(
                     "InputBlocker installed: ok={0}, kb={1}, mouse={2}, note={3}",
                     hooksOk,
@@ -1879,6 +2227,7 @@ namespace AwayScreenOff
             _maxDurationTimer.Stop();
             _keepScreenOffTimer.Stop();
             _desktopWatchTimer.Stop();
+            _hudTimer.Stop();
             HideBlackoutAndRestoreCursor();
             _brightnessGuard.Restore();
             _inputBlocker.Uninstall();
@@ -2097,6 +2446,7 @@ namespace AwayScreenOff
                 if (_maxDurationTimer != null) _maxDurationTimer.Dispose();
                 if (_keepScreenOffTimer != null) _keepScreenOffTimer.Dispose();
                 if (_desktopWatchTimer != null) _desktopWatchTimer.Dispose();
+                if (_hudTimer != null) _hudTimer.Dispose();
                 if (_exitTimer != null) _exitTimer.Dispose();
                 if (_trayIcon != null)
                 {
@@ -2296,7 +2646,7 @@ namespace AwayScreenOff
 
                 using (var ib = new InputBlocker())
                 {
-                    bool hooksOk = ib.Install(null);
+                    bool hooksOk = ib.Install(null, null);
                     lines.Add(string.Format(
                         "input_blocker: ok={0}, kb={1}, mouse={2}, note={3}",
                         hooksOk,
