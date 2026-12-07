@@ -1804,7 +1804,7 @@ namespace AwayScreenOff
 
         private void OnWakeHint(int escCount)
         {
-            RunOnUiThread(delegate
+            PostToUiThread(delegate
             {
                 if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked) return;
                 TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - _startedUtc;
@@ -1854,7 +1854,7 @@ namespace AwayScreenOff
 
         private void OnTripleEscExit()
         {
-            RunOnUiThread(delegate
+            PostToUiThread(delegate
             {
                 if (_exiting || _suspended) return;
                 Logger.Log("Triple-Esc exit sequence detected; restoring desktop.");
@@ -2296,6 +2296,17 @@ namespace AwayScreenOff
                 {
                     action();
                 }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void PostToUiThread(Action action)
+        {
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(action);
             }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
