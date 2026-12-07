@@ -976,8 +976,45 @@ namespace AwayScreenOff
                 0);
         }
 
+        private static readonly string AwayActiveMarkerPath = Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory,
+            "away_active.json");
+
+        private static void WriteAwayActiveMarker(DateTime startedUtc)
+        {
+            try
+            {
+                int pid = Process.GetCurrentProcess().Id;
+                string json = string.Format(
+                    "{{\"pid\":{0},\"startedUtc\":\"{1:O}\",\"notifyWeChatOnSessionDone\":true}}",
+                    pid,
+                    startedUtc);
+                File.WriteAllText(AwayActiveMarkerPath, json, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("WriteAwayActiveMarker failed: " + ex.Message);
+            }
+        }
+
+        private static void ClearAwayActiveMarker()
+        {
+            try
+            {
+                if (File.Exists(AwayActiveMarkerPath))
+                {
+                    File.Delete(AwayActiveMarkerPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("ClearAwayActiveMarker failed: " + ex.Message);
+            }
+        }
+
         public void BeginAwaySequence()
         {
+            ClearAwayActiveMarker();
             int pct;
             if (IsLowBattery(out pct))
             {
@@ -1087,6 +1124,8 @@ namespace AwayScreenOff
             _suspended = false;
             _nonDefaultDesktopCount = 0;
             _lockedSettleReOffCount = 0;
+
+            WriteAwayActiveMarker(_startedUtc);
 
             _batteryTimer.Start();
             _maxDurationTimer.Start();
@@ -1286,6 +1325,7 @@ namespace AwayScreenOff
             _inputBlocker.Uninstall();
             _keepAlive.Dispose();
             _lidGuard.Restore();
+            ClearAwayActiveMarker();
             ReleaseSingleInstanceLockSafe();
 
             try { NativeMethods.LockWorkStation(); } catch { }
@@ -1360,6 +1400,7 @@ namespace AwayScreenOff
             _inputBlocker.Uninstall();
             _keepAlive.Dispose();
             _lidGuard.Restore();
+            ClearAwayActiveMarker();
             ReleaseSingleInstanceLockSafe();
 
             TimeSpan elapsed = _startedUtc == DateTime.MinValue
@@ -1441,6 +1482,7 @@ namespace AwayScreenOff
                         _inputBlocker.Uninstall();
                         _keepAlive.Dispose();
                         _lidGuard.Restore();
+                        ClearAwayActiveMarker();
                         Logger.Log(string.Format(
                             "PBT_APMSUSPEND received (power button / sleep). Input hooks released and lid restored (blockedKb={0}, blockedMouse={1}).",
                             kbBlocked,
@@ -1482,6 +1524,7 @@ namespace AwayScreenOff
         {
             if (disposing)
             {
+                ClearAwayActiveMarker();
                 SystemEvents.SessionSwitch -= OnSessionSwitch;
                 _inputBlocker.Dispose();
                 _keepAlive.Dispose();

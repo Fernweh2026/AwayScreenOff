@@ -21,6 +21,9 @@
   - 不创建全黑遮罩窗口，也不修改设备管理器或驱动配置。
 - **自动关闭蓝牙**
   - 通过 WinRT `Windows.Devices.Radios.Radio` API 关闭蓝牙射频（不影响 Wi-Fi 联网），减少外设误唤醒与功耗。
+- **息屏任务完成微信实时推送（Antigravity & DSH）**
+  - 进入息屏工作状态后会在程序目录写入 `away_active.json`（退出、挂起或锁屏恢复时自动清理）。
+  - 仅在息屏工作运行期间，Antigravity（全局 `Stop` Hook）和 DeepSeek Harness（`dsh-away-notify` 插件监听 `session/event` `turn/end`）每完成一个主会话框任务，都会通过 `每日推送中心` 的 GitHub Actions `instant_notify.yml` 通道将任务摘要实时推送到微信（PushPlus）。
 - **安全边界保护**
   - **单实例互斥**：避免重复启动。
   - **最长运行时长限制**：默认连续保活最长 **3 小时**，超时后自动解除键鼠截断、恢复合盖设置、释放保活请求并锁定屏幕（`LockWorkStation`）。
