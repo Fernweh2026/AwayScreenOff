@@ -231,6 +231,16 @@ namespace AwayScreenOff
 
         [DllImport("wtsapi32.dll")]
         public static extern void WTSFreeMemory(IntPtr pMemory);
+
+        public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessDPIAware();
     }
 
     internal sealed class InputBlocker : IDisposable
@@ -563,6 +573,23 @@ namespace AwayScreenOff
                     NativeMethods.WTSFreeMemory(buf);
                 }
             }
+        }
+
+        public static void EnableDpiAwareness()
+        {
+            try
+            {
+                if (NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+                {
+                    return;
+                }
+            }
+            catch { }
+            try
+            {
+                NativeMethods.SetProcessDPIAware();
+            }
+            catch { }
         }
     }
 
@@ -1081,6 +1108,7 @@ namespace AwayScreenOff
         private void LayoutOverlay()
         {
             if (!_isPrimary || _hudPanel == null) return;
+            _hudPanel.SyncDpiScale();
             _hudPanel.Location = new System.Drawing.Point(
                 Math.Max(12, (ClientSize.Width - _hudPanel.Width) / 2),
                 Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
@@ -1103,20 +1131,54 @@ namespace AwayScreenOff
 
         private sealed class PrtsTerminalPanel : Panel
         {
+            private const int LogicalWidth = 560;
+            private const int LogicalHeight = 236;
             private const int Chamfer = 16;
+            private float _dpiScale = 1f;
             private string _uptimeText = "00:00:00";
             private string _clockText = "--:--:--";
 
             public PrtsTerminalPanel()
             {
-                Size = new System.Drawing.Size(560, 236);
+                Size = new System.Drawing.Size(LogicalWidth, LogicalHeight);
                 BackColor = Color.Black;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
+                SyncDpiScale();
             }
 
             public string UptimeText { get { return _uptimeText; } }
             public string ClockText { get { return _clockText; } }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncDpiScale();
+            }
+
+            public void SyncDpiScale()
+            {
+                float nextScale = 1f;
+                try
+                {
+                    using (Graphics g = CreateGraphics())
+                    {
+                        nextScale = Math.Max(1f, g.DpiX / 96f);
+                    }
+                }
+                catch { }
+                if (Math.Abs(nextScale - _dpiScale) > 0.01f)
+                {
+                    _dpiScale = nextScale;
+                }
+                int targetW = (int)Math.Round(LogicalWidth * _dpiScale);
+                int targetH = (int)Math.Round(LogicalHeight * _dpiScale);
+                if (Size.Width != targetW || Size.Height != targetH)
+                {
+                    Size = new System.Drawing.Size(targetW, targetH);
+                    Invalidate();
+                }
+            }
 
             public void UpdateTelemetry(string uptimeText, string clockText)
             {
@@ -1151,8 +1213,10 @@ namespace AwayScreenOff
             {
                 Graphics g = e.Graphics;
                 g.Clear(Color.Black);
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                g.ScaleTransform(scale, scale);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
                 Color cardBg = Color.FromArgb(11, 15, 20);
                 Color headerBg = Color.FromArgb(16, 22, 30);
@@ -1166,7 +1230,7 @@ namespace AwayScreenOff
                 Color textSlate = Color.FromArgb(148, 163, 184);
                 Color textMuted = Color.FromArgb(92, 108, 126);
 
-                var cardRect = new RectangleF(1f, 1f, Width - 3f, Height - 3f);
+                var cardRect = new RectangleF(1f, 1f, LogicalWidth - 3f, LogicalHeight - 3f);
                 using (GraphicsPath outerPath = BuildChamferedRect(cardRect, Chamfer, Chamfer))
                 {
                     using (var bgBrush = new SolidBrush(cardBg))
@@ -1181,11 +1245,11 @@ namespace AwayScreenOff
                         g.SetClip(clipRegion, CombineMode.Intersect);
                         using (var hdrBrush = new SolidBrush(headerBg))
                         {
-                            g.FillRectangle(hdrBrush, 0, 0, Width, 44);
+                            g.FillRectangle(hdrBrush, 0, 0, LogicalWidth, 44);
                         }
                         using (var stripePen = new Pen(Color.FromArgb(65, 34, 211, 238), 2f))
                         {
-                            for (int sx = Width - 96; sx < Width - 20; sx += 9)
+                            for (int sx = LogicalWidth - 96; sx < LogicalWidth - 20; sx += 9)
                             {
                                 g.DrawLine(stripePen, sx, 34, sx + 10, 14);
                             }
@@ -1206,8 +1270,8 @@ namespace AwayScreenOff
                 }
                 using (var divPen = new Pen(moduleBorder, 1f))
                 {
-                    g.DrawLine(divPen, 16f, 44f, Width - 16f, 44f);
-                    g.DrawLine(divPen, 16f, Height - 48f, Width - 16f, Height - 48f);
+                    g.DrawLine(divPen, 16f, 44f, LogicalWidth - 16f, 44f);
+                    g.DrawLine(divPen, 16f, LogicalHeight - 48f, LogicalWidth - 16f, LogicalHeight - 48f);
                 }
                 using (var accentPen = new Pen(cyan, 2f))
                 {
@@ -1215,8 +1279,8 @@ namespace AwayScreenOff
                     // Top-left & Bottom-right tactical corner L-brackets.
                     g.DrawLine(accentPen, 1f, 16f, 1f, 1f);
                     g.DrawLine(accentPen, 1f, 1f, 22f, 1f);
-                    g.DrawLine(accentPen, Width - 22f, Height - 2f, Width - 2f, Height - 2f);
-                    g.DrawLine(accentPen, Width - 2f, Height - 18f, Width - 2f, Height - 2f);
+                    g.DrawLine(accentPen, LogicalWidth - 22f, LogicalHeight - 2f, LogicalWidth - 2f, LogicalHeight - 2f);
+                    g.DrawLine(accentPen, LogicalWidth - 2f, LogicalHeight - 18f, LogicalWidth - 2f, LogicalHeight - 2f);
                 }
 
                 // Header brand & badge.
@@ -1224,12 +1288,12 @@ namespace AwayScreenOff
                 {
                     g.FillRectangle(badgeBrush, 18f, 18f, 8f, 8f);
                 }
-                using (var hdrFont = new Font("Consolas", 9.5f, FontStyle.Bold))
-                using (var pillFont = new Font("Consolas", 8.5f, FontStyle.Bold))
-                using (var tagFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
-                using (var numFont = new Font("Consolas", 27f, FontStyle.Bold))
-                using (var statusFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Regular))
-                using (var footerFont = new Font("Consolas", 8f, FontStyle.Regular))
+                using (var hdrFont = new Font("Consolas", 12.7f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var pillFont = new Font("Consolas", 11.3f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var tagFont = new Font("Microsoft YaHei UI", 11.3f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var numFont = new Font("Consolas", 36f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var statusFont = new Font("Microsoft YaHei UI", 13.3f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var footerFont = new Font("Consolas", 10.7f, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var cyanBrush = new SolidBrush(cyan))
                 using (var whiteBrush = new SolidBrush(whiteBright))
                 using (var softBrush = new SolidBrush(whiteSoft))
@@ -1238,7 +1302,7 @@ namespace AwayScreenOff
                 {
                     g.DrawString("PRTS // STANDBY TERMINAL", hdrFont, cyanBrush, 34f, 14f);
 
-                    var pillRect = new Rectangle(Width - 172, 13, 62, 19);
+                    var pillRect = new Rectangle(LogicalWidth - 172, 13, 62, 19);
                     using (var pillFill = new SolidBrush(Color.FromArgb(24, 34, 211, 238)))
                     using (var pillPen = new Pen(cyanDim, 1f))
                     {
@@ -1256,13 +1320,13 @@ namespace AwayScreenOff
                     DrawModuleCard(g, leftMod, 10f, 0f, moduleBg, moduleBorder, cyan, "// 已运行时长 · UPTIME", _uptimeText, tagFont, numFont, slateBrush, whiteBrush);
                     DrawModuleCard(g, rightMod, 10f, 0f, moduleBg, moduleBorder, Color.FromArgb(71, 85, 105), "// 当前时间 · CLOCK", _clockText, tagFont, numFont, slateBrush, softBrush);
 
-                    // Bottom status line (strictly no unlock-key or fingerprint hints).
-                    g.FillEllipse(cyanBrush, 20f, Height - 30f, 7f, 7f);
-                    g.DrawString("后台保活运行中 · 任务照常执行", statusFont, softBrush, 34f, Height - 35f);
+                    // Bottom status line (strictly no unlock-key hints).
+                    g.FillEllipse(cyanBrush, 20f, LogicalHeight - 30f, 7f, 7f);
+                    g.DrawString("后台运行中 · 任务照常执行", statusFont, softBrush, 34f, LogicalHeight - 35f);
 
                     using (var rightFmt = new StringFormat { Alignment = StringAlignment.Far })
                     {
-                        g.DrawString("RHODES // NO-SLEEP", footerFont, mutedBrush, new RectangleF(Width - 190f, Height - 32f, 170f, 18f), rightFmt);
+                        g.DrawString("RHODES // NO-SLEEP", footerFont, mutedBrush, new RectangleF(LogicalWidth - 190f, LogicalHeight - 32f, 170f, 18f), rightFmt);
                     }
                 }
             }
@@ -2699,6 +2763,7 @@ namespace AwayScreenOff
         {
             try
             {
+                DesktopHelper.EnableDpiAwareness();
                 bool checkMode = false;
                 bool restoreLidMode = false;
                 bool hardwareOff = false;
