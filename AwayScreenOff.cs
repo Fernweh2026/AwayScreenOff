@@ -3,6 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -1049,11 +1051,7 @@ namespace AwayScreenOff
     internal sealed class BlackoutForm : Form
     {
         private readonly bool _isPrimary;
-        private Label _cornerLabel;
-        private Panel _hudPanel;
-        private Label _hudTitleLabel;
-        private Label _hudBodyLabel;
-        private Label _hudExitLabel;
+        private PrtsTerminalPanel _hudPanel;
 
         public BlackoutForm(Rectangle bounds, bool isPrimary)
         {
@@ -1073,78 +1071,26 @@ namespace AwayScreenOff
 
         private void InitializeStatusOverlay()
         {
-            _cornerLabel = new Label();
-            _cornerLabel.AutoSize = true;
-            _cornerLabel.BackColor = Color.Black;
-            _cornerLabel.ForeColor = Color.FromArgb(52, 52, 52);
-            _cornerLabel.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);
-            _cornerLabel.Text = "● 息屏保活运行中 · 轻触键鼠查看状态 / 连按 3 次 Esc 退出";
-            _cornerLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-            Controls.Add(_cornerLabel);
-
-            _hudPanel = new Panel();
-            _hudPanel.Size = new System.Drawing.Size(520, 152);
-            _hudPanel.BackColor = Color.FromArgb(18, 22, 30);
+            // Idle screen stays 100% pitch black; only the PRTS tactical card appears briefly on touch.
+            _hudPanel = new PrtsTerminalPanel();
             _hudPanel.Visible = false;
-            _hudPanel.Paint += delegate(object sender, PaintEventArgs e)
-            {
-                using (var pen = new Pen(Color.FromArgb(64, 76, 98), 1))
-                {
-                    e.Graphics.DrawRectangle(pen, 0, 0, _hudPanel.Width - 1, _hudPanel.Height - 1);
-                }
-            };
-
-            _hudTitleLabel = new Label();
-            _hudTitleLabel.AutoSize = false;
-            _hudTitleLabel.Bounds = new Rectangle(24, 18, 472, 28);
-            _hudTitleLabel.ForeColor = Color.FromArgb(94, 234, 212);
-            _hudTitleLabel.Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
-            _hudTitleLabel.Text = "● 息屏保活运行中";
-            _hudPanel.Controls.Add(_hudTitleLabel);
-
-            _hudBodyLabel = new Label();
-            _hudBodyLabel.AutoSize = false;
-            _hudBodyLabel.Bounds = new Rectangle(24, 52, 472, 44);
-            _hudBodyLabel.ForeColor = Color.FromArgb(209, 213, 219);
-            _hudBodyLabel.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
-            _hudBodyLabel.Text = "系统保持活跃不休眠 · Antigravity / DSH 后台正常运行中\n提示：黑屏期间未锁屏，指纹无法直接唤醒";
-            _hudPanel.Controls.Add(_hudBodyLabel);
-
-            _hudExitLabel = new Label();
-            _hudExitLabel.AutoSize = false;
-            _hudExitLabel.Bounds = new Rectangle(24, 102, 472, 30);
-            _hudExitLabel.ForeColor = Color.FromArgb(250, 204, 21);
-            _hudExitLabel.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
-            _hudExitLabel.Text = "退出方式：连按 3 次 Esc（0/3）或按 Ctrl + Alt + Del";
-            _hudPanel.Controls.Add(_hudExitLabel);
-
             Controls.Add(_hudPanel);
             LayoutOverlay();
         }
 
         private void LayoutOverlay()
         {
-            if (!_isPrimary) return;
-            if (_cornerLabel != null)
-            {
-                _cornerLabel.Location = new System.Drawing.Point(
-                    Math.Max(16, ClientSize.Width - _cornerLabel.Width - 20),
-                    Math.Max(16, ClientSize.Height - _cornerLabel.Height - 16));
-            }
-            if (_hudPanel != null)
-            {
-                _hudPanel.Location = new System.Drawing.Point(
-                    Math.Max(12, (ClientSize.Width - _hudPanel.Width) / 2),
-                    Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
-            }
+            if (!_isPrimary || _hudPanel == null) return;
+            _hudPanel.Location = new System.Drawing.Point(
+                Math.Max(12, (ClientSize.Width - _hudPanel.Width) / 2),
+                Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
         }
 
-        public void ShowHud(string elapsedText, int escCount)
+        public void ShowHud(string uptimeText, string clockText)
         {
             if (!_isPrimary || _hudPanel == null || IsDisposed) return;
             LayoutOverlay();
-            _hudTitleLabel.Text = string.Format("● 息屏保活运行中（已持续 {0}）", elapsedText);
-            _hudExitLabel.Text = string.Format("退出方式：连按 3 次 Esc（{0}/3）或按 Ctrl + Alt + Del", escCount);
+            _hudPanel.UpdateTelemetry(uptimeText, clockText);
             _hudPanel.Visible = true;
             _hudPanel.BringToFront();
         }
@@ -1153,6 +1099,207 @@ namespace AwayScreenOff
         {
             if (!_isPrimary || _hudPanel == null || IsDisposed) return;
             _hudPanel.Visible = false;
+        }
+
+        private sealed class PrtsTerminalPanel : Panel
+        {
+            private const int Chamfer = 16;
+            private string _uptimeText = "00:00:00";
+            private string _clockText = "--:--:--";
+
+            public PrtsTerminalPanel()
+            {
+                Size = new System.Drawing.Size(560, 236);
+                BackColor = Color.Black;
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+            }
+
+            public string UptimeText { get { return _uptimeText; } }
+            public string ClockText { get { return _clockText; } }
+
+            public void UpdateTelemetry(string uptimeText, string clockText)
+            {
+                string nextUptime = string.IsNullOrEmpty(uptimeText) ? "00:00:00" : uptimeText;
+                string nextClock = string.IsNullOrEmpty(clockText) ? DateTime.Now.ToString("HH:mm:ss") : clockText;
+                if (nextUptime == _uptimeText && nextClock == _clockText && Visible) return;
+                _uptimeText = nextUptime;
+                _clockText = nextClock;
+                Invalidate();
+            }
+
+            private static GraphicsPath BuildChamferedRect(RectangleF rect, float cutTopRight, float cutBottomLeft)
+            {
+                var path = new GraphicsPath();
+                float l = rect.Left;
+                float t = rect.Top;
+                float r = rect.Right;
+                float b = rect.Bottom;
+                path.AddPolygon(new PointF[]
+                {
+                    new PointF(l, t),
+                    new PointF(r - cutTopRight, t),
+                    new PointF(r, t + cutTopRight),
+                    new PointF(r, b),
+                    new PointF(l + cutBottomLeft, b),
+                    new PointF(l, b - cutBottomLeft),
+                });
+                return path;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(Color.Black);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                Color cardBg = Color.FromArgb(11, 15, 20);
+                Color headerBg = Color.FromArgb(16, 22, 30);
+                Color moduleBg = Color.FromArgb(15, 22, 32);
+                Color borderSlate = Color.FromArgb(42, 58, 75);
+                Color moduleBorder = Color.FromArgb(28, 40, 54);
+                Color cyan = Color.FromArgb(34, 211, 238);
+                Color cyanDim = Color.FromArgb(20, 108, 126);
+                Color whiteBright = Color.FromArgb(248, 250, 252);
+                Color whiteSoft = Color.FromArgb(226, 232, 240);
+                Color textSlate = Color.FromArgb(148, 163, 184);
+                Color textMuted = Color.FromArgb(92, 108, 126);
+
+                var cardRect = new RectangleF(1f, 1f, Width - 3f, Height - 3f);
+                using (GraphicsPath outerPath = BuildChamferedRect(cardRect, Chamfer, Chamfer))
+                {
+                    using (var bgBrush = new SolidBrush(cardBg))
+                    {
+                        g.FillPath(bgBrush, outerPath);
+                    }
+
+                    // Header strip clipped neatly to the outer chamfered silhouette.
+                    Region prevClip = g.Clip;
+                    using (var clipRegion = new Region(outerPath))
+                    {
+                        g.SetClip(clipRegion, CombineMode.Intersect);
+                        using (var hdrBrush = new SolidBrush(headerBg))
+                        {
+                            g.FillRectangle(hdrBrush, 0, 0, Width, 44);
+                        }
+                        using (var stripePen = new Pen(Color.FromArgb(65, 34, 211, 238), 2f))
+                        {
+                            for (int sx = Width - 96; sx < Width - 20; sx += 9)
+                            {
+                                g.DrawLine(stripePen, sx, 34, sx + 10, 14);
+                            }
+                        }
+                    }
+                    g.Clip = prevClip;
+
+                    using (var borderPen = new Pen(borderSlate, 1.2f))
+                    {
+                        g.DrawPath(borderPen, outerPath);
+                    }
+                }
+
+                // Left vertical status strip & header divider.
+                using (var leftBarBrush = new SolidBrush(cyan))
+                {
+                    g.FillRectangle(leftBarBrush, 1f, 52f, 3f, 118f);
+                }
+                using (var divPen = new Pen(moduleBorder, 1f))
+                {
+                    g.DrawLine(divPen, 16f, 44f, Width - 16f, 44f);
+                    g.DrawLine(divPen, 16f, Height - 48f, Width - 16f, Height - 48f);
+                }
+                using (var accentPen = new Pen(cyan, 2f))
+                {
+                    g.DrawLine(accentPen, 16f, 44f, 88f, 44f);
+                    // Top-left & Bottom-right tactical corner L-brackets.
+                    g.DrawLine(accentPen, 1f, 16f, 1f, 1f);
+                    g.DrawLine(accentPen, 1f, 1f, 22f, 1f);
+                    g.DrawLine(accentPen, Width - 22f, Height - 2f, Width - 2f, Height - 2f);
+                    g.DrawLine(accentPen, Width - 2f, Height - 18f, Width - 2f, Height - 2f);
+                }
+
+                // Header brand & badge.
+                using (var badgeBrush = new SolidBrush(cyan))
+                {
+                    g.FillRectangle(badgeBrush, 18f, 18f, 8f, 8f);
+                }
+                using (var hdrFont = new Font("Consolas", 9.5f, FontStyle.Bold))
+                using (var pillFont = new Font("Consolas", 8.5f, FontStyle.Bold))
+                using (var tagFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
+                using (var numFont = new Font("Consolas", 27f, FontStyle.Bold))
+                using (var statusFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Regular))
+                using (var footerFont = new Font("Consolas", 8f, FontStyle.Regular))
+                using (var cyanBrush = new SolidBrush(cyan))
+                using (var whiteBrush = new SolidBrush(whiteBright))
+                using (var softBrush = new SolidBrush(whiteSoft))
+                using (var slateBrush = new SolidBrush(textSlate))
+                using (var mutedBrush = new SolidBrush(textMuted))
+                {
+                    g.DrawString("PRTS // STANDBY TERMINAL", hdrFont, cyanBrush, 34f, 14f);
+
+                    var pillRect = new Rectangle(Width - 172, 13, 62, 19);
+                    using (var pillFill = new SolidBrush(Color.FromArgb(24, 34, 211, 238)))
+                    using (var pillPen = new Pen(cyanDim, 1f))
+                    {
+                        g.FillRectangle(pillFill, pillRect);
+                        g.DrawRectangle(pillPen, pillRect);
+                    }
+                    using (var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    {
+                        g.DrawString("ONLINE", pillFont, cyanBrush, pillRect, centerFmt);
+                    }
+
+                    // Two telemetry sub-cards: UPTIME & LOCAL TIME.
+                    var leftMod = new RectangleF(20f, 58f, 252f, 114f);
+                    var rightMod = new RectangleF(288f, 58f, 252f, 114f);
+                    DrawModuleCard(g, leftMod, 10f, 0f, moduleBg, moduleBorder, cyan, "// 已运行时长 · UPTIME", _uptimeText, tagFont, numFont, slateBrush, whiteBrush);
+                    DrawModuleCard(g, rightMod, 10f, 0f, moduleBg, moduleBorder, Color.FromArgb(71, 85, 105), "// 当前时间 · CLOCK", _clockText, tagFont, numFont, slateBrush, softBrush);
+
+                    // Bottom status line (strictly no unlock-key or fingerprint hints).
+                    g.FillEllipse(cyanBrush, 20f, Height - 30f, 7f, 7f);
+                    g.DrawString("后台保活运行中 · 任务照常执行", statusFont, softBrush, 34f, Height - 35f);
+
+                    using (var rightFmt = new StringFormat { Alignment = StringAlignment.Far })
+                    {
+                        g.DrawString("RHODES // NO-SLEEP", footerFont, mutedBrush, new RectangleF(Width - 190f, Height - 32f, 170f, 18f), rightFmt);
+                    }
+                }
+            }
+
+            private static void DrawModuleCard(
+                Graphics g,
+                RectangleF rect,
+                float cutTopRight,
+                float cutBottomLeft,
+                Color bg,
+                Color border,
+                Color accent,
+                string label,
+                string value,
+                Font labelFont,
+                Font valueFont,
+                Brush labelBrush,
+                Brush valueBrush)
+            {
+                using (GraphicsPath path = BuildChamferedRect(rect, cutTopRight, cutBottomLeft))
+                {
+                    using (var bgBrush = new SolidBrush(bg))
+                    {
+                        g.FillPath(bgBrush, path);
+                    }
+                    using (var borderPen = new Pen(border, 1f))
+                    {
+                        g.DrawPath(borderPen, path);
+                    }
+                }
+                using (var topTick = new Pen(accent, 2f))
+                {
+                    g.DrawLine(topTick, rect.Left + 12f, rect.Top, rect.Left + 44f, rect.Top);
+                }
+                g.DrawString(label, labelFont, labelBrush, rect.Left + 16f, rect.Top + 14f);
+                g.DrawString(value, valueFont, valueBrush, rect.Left + 14f, rect.Top + 44f);
+            }
         }
 
         protected override CreateParams CreateParams
@@ -1537,6 +1684,7 @@ namespace AwayScreenOff
         private readonly System.Windows.Forms.Timer _keepScreenOffTimer;
         private readonly System.Windows.Forms.Timer _desktopWatchTimer;
         private readonly System.Windows.Forms.Timer _hudTimer;
+        private readonly System.Windows.Forms.Timer _hudLiveTimer;
         private readonly System.Windows.Forms.Timer _exitTimer;
 
         private Mutex _awayActiveMutex;
@@ -1627,6 +1775,18 @@ namespace AwayScreenOff
             _hudTimer = new System.Windows.Forms.Timer();
             _hudTimer.Interval = HudRevealDurationMs;
             _hudTimer.Tick += OnHudTimerTick;
+
+            _hudLiveTimer = new System.Windows.Forms.Timer();
+            _hudLiveTimer.Interval = 1000;
+            _hudLiveTimer.Tick += delegate
+            {
+                if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked || !_hudAwake)
+                {
+                    _hudLiveTimer.Stop();
+                    return;
+                }
+                UpdateHudDisplay();
+            };
 
             _exitTimer = new System.Windows.Forms.Timer();
             _exitTimer.Interval = 5500;
@@ -1807,14 +1967,10 @@ namespace AwayScreenOff
             PostToUiThread(delegate
             {
                 if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked) return;
-                TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - _startedUtc;
-                string elapsedText = FormatDuration(elapsed);
-                for (int i = 0; i < _blackoutForms.Count; i++)
-                {
-                    _blackoutForms[i].ShowHud(elapsedText, escCount);
-                }
+                UpdateHudDisplay();
                 _hudTimer.Stop();
                 _hudTimer.Start();
+                _hudLiveTimer.Start();
 
                 if (!_hudAwake)
                 {
@@ -1827,6 +1983,24 @@ namespace AwayScreenOff
             });
         }
 
+        private void UpdateHudDisplay()
+        {
+            TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - _startedUtc;
+            if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+            string uptimeText = FormatHmsDuration(elapsed);
+            string clockText = DateTime.Now.ToString("HH:mm:ss");
+            for (int i = 0; i < _blackoutForms.Count; i++)
+            {
+                _blackoutForms[i].ShowHud(uptimeText, clockText);
+            }
+        }
+
+        private static string FormatHmsDuration(TimeSpan elapsed)
+        {
+            int totalHours = (int)Math.Floor(elapsed.TotalHours);
+            return string.Format("{0:D2}:{1:D2}:{2:D2}", totalHours, elapsed.Minutes, elapsed.Seconds);
+        }
+
         private void OnHudTimerTick(object sender, EventArgs e)
         {
             _hudTimer.Stop();
@@ -1835,6 +2009,7 @@ namespace AwayScreenOff
 
         private void HideHudAndReDim()
         {
+            _hudLiveTimer.Stop();
             for (int i = 0; i < _blackoutForms.Count; i++)
             {
                 _blackoutForms[i].HideHud();
@@ -1865,6 +2040,7 @@ namespace AwayScreenOff
         private void HideBlackoutAndRestoreCursor()
         {
             _hudTimer.Stop();
+            _hudLiveTimer.Stop();
             _hudAwake = false;
             if (_cursorHidden)
             {
@@ -2228,6 +2404,7 @@ namespace AwayScreenOff
             _keepScreenOffTimer.Stop();
             _desktopWatchTimer.Stop();
             _hudTimer.Stop();
+            _hudLiveTimer.Stop();
             HideBlackoutAndRestoreCursor();
             _brightnessGuard.Restore();
             _inputBlocker.Uninstall();
@@ -2458,6 +2635,7 @@ namespace AwayScreenOff
                 if (_keepScreenOffTimer != null) _keepScreenOffTimer.Dispose();
                 if (_desktopWatchTimer != null) _desktopWatchTimer.Dispose();
                 if (_hudTimer != null) _hudTimer.Dispose();
+                if (_hudLiveTimer != null) _hudLiveTimer.Dispose();
                 if (_exitTimer != null) _exitTimer.Dispose();
                 if (_trayIcon != null)
                 {
