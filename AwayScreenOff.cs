@@ -53,6 +53,8 @@ namespace AwayScreenOff
         public const uint ES_DISPLAY_REQUIRED = 0x00000002;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
 
@@ -401,7 +403,7 @@ namespace AwayScreenOff
                 else if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN)
                 {
                     _escPressCount = 0;
-                    NotifyWakeHint(0, true);
+                    NotifyWakeHint(0, false);
                 }
 
                 return new IntPtr(1);
@@ -800,11 +802,10 @@ namespace AwayScreenOff
         {
             lock (_sync)
             {
-                if (_disposed) return false;
-                if (_dimmed && !_restored) return true;
+                if (_disposed || _restored) return false;
+                if (_dimmed) return true;
 
                 _savedLevels.Clear();
-                _restored = false;
 
                 try
                 {
@@ -879,8 +880,9 @@ namespace AwayScreenOff
         {
             lock (_sync)
             {
-                if (_disposed || !_dimmed || _restored) return;
+                if (_disposed || _restored) return;
                 _restored = true;
+                if (!_dimmed) return;
                 _dimmed = false;
 
                 try
@@ -1428,6 +1430,19 @@ namespace AwayScreenOff
                     NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
             }
         }
+
+        public void ReinforceTopMost()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            NativeMethods.SetWindowPos(
+                Handle,
+                NativeMethods.HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
     }
 
     internal sealed class LidActionGuard : IDisposable
@@ -1805,6 +1820,8 @@ namespace AwayScreenOff
         private bool _cursorHidden;
         private bool _hudAwake;
         private bool _exiting;
+        private bool _awaitingDisplayOffBeforeClose;
+        private int _standbySettleRetries;
         private int _lastDisplayState = -1;
         private int _nonDefaultDesktopCount;
         private int _monitorReOffCount;
@@ -2357,6 +2374,14 @@ namespace AwayScreenOff
             _graceTimer.Stop();
             if (_exiting) return;
 
+            if (_trayMenu != null && _trayMenu.Visible)
+            {
+                _graceStartUtc = DateTime.UtcNow;
+                _graceTimer.Interval = GracePollIntervalMs;
+                _graceTimer.Start();
+                return;
+            }
+
             double elapsedMs = (DateTime.UtcNow - _graceStartUtc).TotalMilliseconds;
             uint idleMs = DesktopHelper.GetIdleTimeMs();
             if (idleMs < InputQuietThresholdMs && elapsedMs < MaxGraceWaitMs)
@@ -2462,12 +2487,21 @@ namespace AwayScreenOff
             }
             else if (!alreadyLocked)
             {
+                if (_trayMenu != null && _trayMenu.Visible)
+                {
+                    try { _trayMenu.Close(); } catch { }
+                }
                 ShowBlackoutAndHideCursor();
-                _brightnessGuard.DimToZero();
-                Logger.Log(string.Format(
-                    "ActiveBlackout engaged: screens={0}, brightness={1}",
-                    _blackoutForms.Count,
-                    _brightnessGuard.DiagnosticNote ?? "none"));
+                int screenCount = _blackoutForms.Count;
+                // Run WMI brightness dimming off the UI thread so WH_KEYBOARD_LL / WH_MOUSE_LL hooks stay lock-free.
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    _brightnessGuard.DimToZero();
+                    Logger.Log(string.Format(
+                        "ActiveBlackout engaged: screens={0}, brightness={1}",
+                        screenCount,
+                        _brightnessGuard.DiagnosticNote ?? "none"));
+                });
             }
             else
             {
@@ -2536,6 +2570,21 @@ namespace AwayScreenOff
         private void OnKeepScreenOffTick(object sender, EventArgs e)
         {
             _keepScreenOffTimer.Stop();
+            if (_awaitingDisplayOffBeforeClose)
+            {
+                if (_lastDisplayState != 0 && _standbySettleRetries < 3)
+                {
+                    _standbySettleRetries++;
+                    Logger.Log("Standby fallback re-sending SC_MONITORPOWER=2 (attempt=" + _standbySettleRetries + ").");
+                    TurnOffDisplaySync();
+                    _keepScreenOffTimer.Interval = 1200;
+                    _keepScreenOffTimer.Start();
+                    return;
+                }
+                _awaitingDisplayOffBeforeClose = false;
+                Close();
+                return;
+            }
             if (!_hardwareOff || !_awayActive || _exiting || _suspended) return;
 
             if (!_sessionLocked)
@@ -2628,13 +2677,22 @@ namespace AwayScreenOff
         {
             PowerStatus ps = SystemInformation.PowerStatus;
             percent = (int)Math.Round(ps.BatteryLifePercent * 100);
-            bool hasBattery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0;
+            bool isUnknown = (ps.BatteryChargeStatus & BatteryChargeStatus.Unknown) == BatteryChargeStatus.Unknown;
+            bool hasBattery = !isUnknown && (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0;
             return hasBattery && ps.PowerLineStatus == PowerLineStatus.Offline && percent < LowBatteryPercentThreshold;
         }
 
         private void OnBatteryAndKeepAliveTick(object sender, EventArgs e)
         {
             if (_exiting || _suspended) return;
+
+            if (!_hardwareOff && !_sessionLocked)
+            {
+                for (int i = 0; i < _blackoutForms.Count; i++)
+                {
+                    _blackoutForms[i].ReinforceTopMost();
+                }
+            }
 
             if (_maintainEndsUtc != DateTime.MinValue && DateTime.UtcNow >= _maintainEndsUtc)
             {
@@ -2712,19 +2770,23 @@ namespace AwayScreenOff
                 if (suspended)
                 {
                     Logger.Log("SetSuspendState(Suspend) succeeded; system entering real standby.");
+                    Close();
+                    return;
                 }
-                else
-                {
-                    Logger.Log("SetSuspendState(Suspend) returned false (err=" + Marshal.GetLastWin32Error() + "); falling back to SC_MONITORPOWER=2.");
-                    TurnOffDisplaySync();
-                }
+                Logger.Log("SetSuspendState(Suspend) returned false (err=" + Marshal.GetLastWin32Error() + "); using monitored SC_MONITORPOWER=2 fallback.");
             }
             catch (Exception ex)
             {
-                Logger.Log("TriggerSystemStandby failed: " + ex.Message + "; falling back to SC_MONITORPOWER=2.");
-                TurnOffDisplaySync();
+                Logger.Log("TriggerSystemStandby failed: " + ex.Message + "; using monitored SC_MONITORPOWER=2 fallback.");
             }
-            Close();
+
+            _awaitingDisplayOffBeforeClose = true;
+            _standbySettleRetries = 0;
+            TurnOffDisplaySync();
+            _keepScreenOffTimer.Interval = 1200;
+            _keepScreenOffTimer.Start();
+            _exitTimer.Interval = 5000;
+            _exitTimer.Start();
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -2895,7 +2957,14 @@ namespace AwayScreenOff
                         {
                             _lastDisplayState = unchecked((int)setting.Data);
                             Logger.Log("Console display state changed -> " + _lastDisplayState + " (0=Off,1=On,2=Dim)");
-                            if (_hardwareOff && _awayActive && !_exiting && !_suspended && _lastDisplayState != 0)
+                            if (_awaitingDisplayOffBeforeClose && _lastDisplayState == 0)
+                            {
+                                _awaitingDisplayOffBeforeClose = false;
+                                _keepScreenOffTimer.Stop();
+                                _exitTimer.Stop();
+                                Close();
+                            }
+                            else if (_hardwareOff && _awayActive && !_exiting && !_suspended && _lastDisplayState != 0)
                             {
                                 ScheduleKeepScreenOff(GetDisplayReOffDelayMs());
                             }
