@@ -156,6 +156,13 @@ namespace AwayScreenOff
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool LockWorkStation();
 
+        [DllImport("powrprof.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetSuspendState(
+            [MarshalAs(UnmanagedType.Bool)] bool Hibernate,
+            [MarshalAs(UnmanagedType.Bool)] bool ForceCritical,
+            [MarshalAs(UnmanagedType.Bool)] bool DisableWakeEvent);
+
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
@@ -251,6 +258,7 @@ namespace AwayScreenOff
         private NativeMethods.LowLevelHookProc _mouseProc;
         private Action<int> _onWakeHint;
         private Action _onTripleEscExit;
+        private Action _onRightClick;
         private bool _blocking;
         private bool _escDown;
         private int _escPressCount;
@@ -276,11 +284,12 @@ namespace AwayScreenOff
         public long BlockedMouseCount { get { return Interlocked.Read(ref _blockedMouseCount); } }
         public string DiagnosticNote { get; private set; }
 
-        public bool Install(Action<int> onWakeHint, Action onTripleEscExit)
+        public bool Install(Action<int> onWakeHint, Action onTripleEscExit, Action onRightClick = null)
         {
             Uninstall();
             _onWakeHint = onWakeHint;
             _onTripleEscExit = onTripleEscExit;
+            _onRightClick = onRightClick;
             _escDown = false;
             _escPressCount = 0;
             _escWindowStartTick = 0;
@@ -331,6 +340,7 @@ namespace AwayScreenOff
             _blocking = false;
             _onWakeHint = null;
             _onTripleEscExit = null;
+            _onRightClick = null;
             _escDown = false;
             _escPressCount = 0;
 
@@ -405,10 +415,17 @@ namespace AwayScreenOff
             {
                 Interlocked.Increment(ref _blockedMouseCount);
                 int msg = wParam.ToInt32();
-                if (msg == NativeMethods.WM_LBUTTONDOWN ||
-                    msg == NativeMethods.WM_RBUTTONDOWN ||
-                    msg == NativeMethods.WM_MBUTTONDOWN ||
-                    msg == NativeMethods.WM_MOUSEWHEEL)
+                if (msg == NativeMethods.WM_RBUTTONDOWN)
+                {
+                    NotifyRightClick();
+                    NotifyWakeHint(GetCurrentEscCountIfFresh(), true);
+                }
+                else if (msg == NativeMethods.WM_LBUTTONDOWN ||
+                    msg == NativeMethods.WM_MBUTTONDOWN)
+                {
+                    NotifyWakeHint(GetCurrentEscCountIfFresh(), true);
+                }
+                else if (msg == NativeMethods.WM_MOUSEWHEEL)
                 {
                     NotifyWakeHint(GetCurrentEscCountIfFresh(), false);
                 }
@@ -470,6 +487,15 @@ namespace AwayScreenOff
         private void NotifyTripleEscExit()
         {
             Action cb = _onTripleEscExit;
+            if (cb != null)
+            {
+                try { cb(); } catch { }
+            }
+        }
+
+        private void NotifyRightClick()
+        {
+            Action cb = _onRightClick;
             if (cb != null)
             {
                 try { cb(); } catch { }
@@ -1114,11 +1140,11 @@ namespace AwayScreenOff
                 Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
         }
 
-        public void ShowHud(string uptimeText, string clockText)
+        public void ShowHud(string uptimeText, string clockText, string footerStatusText = null)
         {
             if (!_isPrimary || _hudPanel == null || IsDisposed) return;
             LayoutOverlay();
-            _hudPanel.UpdateTelemetry(uptimeText, clockText);
+            _hudPanel.UpdateTelemetry(uptimeText, clockText, footerStatusText);
             _hudPanel.Visible = true;
             _hudPanel.BringToFront();
         }
@@ -1137,6 +1163,7 @@ namespace AwayScreenOff
             private float _dpiScale = 1f;
             private string _uptimeText = "00:00:00";
             private string _clockText = "--:--:--";
+            private string _footerText = "RHODES // NO-SLEEP";
 
             public PrtsTerminalPanel()
             {
@@ -1149,6 +1176,7 @@ namespace AwayScreenOff
 
             public string UptimeText { get { return _uptimeText; } }
             public string ClockText { get { return _clockText; } }
+            public string FooterText { get { return _footerText; } }
 
             protected override void OnHandleCreated(EventArgs e)
             {
@@ -1180,13 +1208,15 @@ namespace AwayScreenOff
                 }
             }
 
-            public void UpdateTelemetry(string uptimeText, string clockText)
+            public void UpdateTelemetry(string uptimeText, string clockText, string footerStatusText = null)
             {
                 string nextUptime = string.IsNullOrEmpty(uptimeText) ? "00:00:00" : uptimeText;
                 string nextClock = string.IsNullOrEmpty(clockText) ? DateTime.Now.ToString("HH:mm:ss") : clockText;
-                if (nextUptime == _uptimeText && nextClock == _clockText && Visible) return;
+                string nextFooter = string.IsNullOrEmpty(footerStatusText) ? "RHODES // NO-SLEEP" : footerStatusText;
+                if (nextUptime == _uptimeText && nextClock == _clockText && nextFooter == _footerText && Visible) return;
                 _uptimeText = nextUptime;
                 _clockText = nextClock;
+                _footerText = nextFooter;
                 Invalidate();
             }
 
@@ -1293,7 +1323,7 @@ namespace AwayScreenOff
                 using (var tagFont = new Font("Microsoft YaHei UI", 11.3f, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var numFont = new Font("Consolas", 36f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var statusFont = new Font("Microsoft YaHei UI", 13.3f, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var footerFont = new Font("Consolas", 10.7f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var footerFont = new Font("Microsoft YaHei UI", 11.0f, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var cyanBrush = new SolidBrush(cyan))
                 using (var whiteBrush = new SolidBrush(whiteBright))
                 using (var softBrush = new SolidBrush(whiteSoft))
@@ -1326,7 +1356,7 @@ namespace AwayScreenOff
 
                     using (var rightFmt = new StringFormat { Alignment = StringAlignment.Far })
                     {
-                        g.DrawString("RHODES // NO-SLEEP", footerFont, mutedBrush, new RectangleF(LogicalWidth - 190f, LogicalHeight - 32f, 170f, 18f), rightFmt);
+                        g.DrawString(_footerText, footerFont, slateBrush, new RectangleF(240f, LogicalHeight - 34f, LogicalWidth - 260f, 20f), rightFmt);
                     }
                 }
             }
@@ -1749,12 +1779,23 @@ namespace AwayScreenOff
         private readonly System.Windows.Forms.Timer _desktopWatchTimer;
         private readonly System.Windows.Forms.Timer _hudTimer;
         private readonly System.Windows.Forms.Timer _hudLiveTimer;
+        private readonly System.Windows.Forms.Timer _standbyTimer;
         private readonly System.Windows.Forms.Timer _exitTimer;
+        private readonly List<ToolStripMenuItem> _durationMenuItems = new List<ToolStripMenuItem>();
+
+        private static readonly int[] MaintainPresetMinutes = new int[] { 30, 60, 90, 120, 150, 180 };
+        private static readonly string[] MaintainPresetLabels = new string[] { "0.5 小时", "1 小时", "1.5 小时（默认）", "2 小时", "2.5 小时", "3 小时" };
+        private const int DefaultPresetIndex = 2; // 90 minutes = 1.5 hours
+        private const int MinPresetCycleSafetyMarginSeconds = 60;
 
         private Mutex _awayActiveMutex;
         private IntPtr _powerNotifyHandle = IntPtr.Zero;
         private DateTime _graceStartUtc;
         private DateTime _startedUtc;
+        private DateTime _maintainEndsUtc = DateTime.MinValue;
+        private TimeSpan _maintainDuration = TimeSpan.FromMinutes(90);
+        private string _activePresetShortLabel = "1.5h";
+        private int _selectedPresetIndex = DefaultPresetIndex;
         private DateTime _sessionLockedUtc = DateTime.MinValue;
         private DateTime _lastMonitorOffSentUtc = DateTime.MinValue;
         private bool _awayActive;
@@ -1773,7 +1814,7 @@ namespace AwayScreenOff
         private const int GracePollIntervalMs = 250;
         private const int InputQuietThresholdMs = 1500;
         private const int MaxGraceWaitMs = 6000;
-        private const int BatteryPollIntervalMs = 30000;
+        private const int BatteryPollIntervalMs = 5000;
         private const int DesktopWatchIntervalMs = 400;
         private const int HudRevealDurationMs = 5000;
         private const int MonitorReOffDebounceMs = 250;
@@ -1783,14 +1824,14 @@ namespace AwayScreenOff
         private const int PostLockSettleWindowMs = 5000;
         private const int MaxLockedSettleReOffAttempts = 5;
         private const int MonitorReOffCooldownMs = 1200;
-        private const int MaxDurationMs = 3 * 60 * 60 * 1000;
-        private static readonly TimeSpan MaxDuration = TimeSpan.FromHours(3);
+        public const double DefaultMaintainHours = 1.5;
         public const int LowBatteryPercentThreshold = 30;
 
-        public AwayWatcherForm(Action releaseSingleInstanceLock, bool hardwareOff)
+        public AwayWatcherForm(Action releaseSingleInstanceLock, bool hardwareOff, double? initialHoursOverride = null)
         {
             _releaseSingleInstanceLock = releaseSingleInstanceLock;
             _hardwareOff = hardwareOff;
+            InitializeMaintainDuration(initialHoursOverride);
 
             ShowInTaskbar = false;
             FormBorderStyle = FormBorderStyle.None;
@@ -1802,13 +1843,23 @@ namespace AwayScreenOff
             _appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _appIcon ?? SystemIcons.Information;
-            _trayIcon.Text = hardwareOff
-                ? "息屏保活运行中（硬件息屏，连按3次Esc或Ctrl+Alt+Del退出）"
-                : "息屏保活运行中（黑屏保活，连按3次Esc或Ctrl+Alt+Del退出）";
+            UpdateTrayIconText();
             _trayIcon.Visible = true;
 
             _trayMenu = new ContextMenuStrip();
-            var stopItem = new ToolStripMenuItem("立即结束保活并恢复正常睡眠");
+            var durationMenu = new ToolStripMenuItem("维持时长");
+            for (int i = 0; i < MaintainPresetMinutes.Length; i++)
+            {
+                int idx = i;
+                var presetItem = new ToolStripMenuItem(MaintainPresetLabels[i]);
+                presetItem.Checked = (i == _selectedPresetIndex);
+                presetItem.Click += delegate { SelectMaintainPreset(idx, "tray-menu"); };
+                durationMenu.DropDownItems.Add(presetItem);
+                _durationMenuItems.Add(presetItem);
+            }
+            _trayMenu.Items.Add(durationMenu);
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            var stopItem = new ToolStripMenuItem("立即结束维持并恢复正常");
             stopItem.Click += delegate { FinishAndRestore("手动恢复正常睡眠模式"); };
             _trayMenu.Items.Add(stopItem);
             _trayIcon.ContextMenuStrip = _trayMenu;
@@ -1822,10 +1873,20 @@ namespace AwayScreenOff
             _batteryTimer.Tick += OnBatteryAndKeepAliveTick;
 
             _maxDurationTimer = new System.Windows.Forms.Timer();
-            _maxDurationTimer.Interval = MaxDurationMs;
+            _maxDurationTimer.Interval = Math.Max(1000, (int)Math.Min(int.MaxValue, _maintainDuration.TotalMilliseconds));
             _maxDurationTimer.Tick += delegate
             {
-                ExitSafelyWhileLocked("Max duration timer reached (3 hours). Releasing input hooks, restoring lid action and locking.");
+                EnterRealStandbyAndExit(string.Format(
+                    "Maintain timer reached ({0}). Releasing guards, restoring brightness/lid, locking and entering real sleep.",
+                    _activePresetShortLabel));
+            };
+
+            _standbyTimer = new System.Windows.Forms.Timer();
+            _standbyTimer.Interval = 550;
+            _standbyTimer.Tick += delegate
+            {
+                _standbyTimer.Stop();
+                TriggerSystemStandbyAndClose();
             };
 
             _keepScreenOffTimer = new System.Windows.Forms.Timer();
@@ -2026,6 +2087,130 @@ namespace AwayScreenOff
             return form;
         }
 
+        private static string FormatPresetHoursShort(double hours)
+        {
+            if (Math.Abs(hours - Math.Round(hours, 1)) < 0.02)
+            {
+                return hours.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "h";
+            }
+            return hours.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "h";
+        }
+
+        private void InitializeMaintainDuration(double? initialHoursOverride)
+        {
+            if (initialHoursOverride.HasValue && initialHoursOverride.Value > 0)
+            {
+                double minutes = initialHoursOverride.Value * 60.0;
+                int matched = -1;
+                for (int i = 0; i < MaintainPresetMinutes.Length; i++)
+                {
+                    if (Math.Abs(MaintainPresetMinutes[i] - minutes) < 0.25)
+                    {
+                        matched = i;
+                        break;
+                    }
+                }
+                if (matched >= 0)
+                {
+                    _selectedPresetIndex = matched;
+                    _maintainDuration = TimeSpan.FromMinutes(MaintainPresetMinutes[matched]);
+                    _activePresetShortLabel = FormatPresetHoursShort(MaintainPresetMinutes[matched] / 60.0);
+                }
+                else
+                {
+                    _selectedPresetIndex = -1;
+                    _maintainDuration = TimeSpan.FromMinutes(Math.Max(0.05, minutes));
+                    _activePresetShortLabel = FormatPresetHoursShort(initialHoursOverride.Value);
+                }
+                return;
+            }
+
+            _selectedPresetIndex = DefaultPresetIndex;
+            _maintainDuration = TimeSpan.FromMinutes(MaintainPresetMinutes[DefaultPresetIndex]);
+            _activePresetShortLabel = FormatPresetHoursShort(MaintainPresetMinutes[DefaultPresetIndex] / 60.0);
+        }
+
+        private void UpdateTrayIconText()
+        {
+            try
+            {
+                string modeTag = _hardwareOff ? "硬件息屏" : "维持 " + _activePresetShortLabel;
+                string txt = string.Format("息屏工作（{0} · 连按3次Esc退出）", modeTag);
+                if (txt.Length >= 64) txt = txt.Substring(0, 63);
+                _trayIcon.Text = txt;
+            }
+            catch { }
+        }
+
+        private void SelectMaintainPreset(int index, string triggerSource)
+        {
+            if (index < 0 || index >= MaintainPresetMinutes.Length || _exiting) return;
+            _selectedPresetIndex = index;
+            _maintainDuration = TimeSpan.FromMinutes(MaintainPresetMinutes[index]);
+            _activePresetShortLabel = FormatPresetHoursShort(MaintainPresetMinutes[index] / 60.0);
+
+            for (int i = 0; i < _durationMenuItems.Count; i++)
+            {
+                _durationMenuItems[i].Checked = (i == index);
+            }
+            UpdateTrayIconText();
+
+            if (_startedUtc != DateTime.MinValue)
+            {
+                DateTime now = DateTime.UtcNow;
+                DateTime targetEnd = _startedUtc + _maintainDuration;
+                DateTime minSafeEnd = now.AddSeconds(MinPresetCycleSafetyMarginSeconds);
+                _maintainEndsUtc = targetEnd > minSafeEnd ? targetEnd : minSafeEnd;
+                ResyncMaxDurationTimer();
+                Logger.Log(string.Format(
+                    "Maintain duration switched via {0}: preset={1}, endsUtc={2:O}",
+                    triggerSource,
+                    _activePresetShortLabel,
+                    _maintainEndsUtc));
+            }
+            else
+            {
+                Logger.Log(string.Format("Maintain duration pre-selected via {0}: preset={1}", triggerSource, _activePresetShortLabel));
+            }
+
+            if (_hudAwake)
+            {
+                UpdateHudDisplay();
+                _hudTimer.Stop();
+                _hudTimer.Start();
+            }
+        }
+
+        private void CycleMaintainDurationPreset()
+        {
+            int nextIndex = _selectedPresetIndex >= 0
+                ? (_selectedPresetIndex + 1) % MaintainPresetMinutes.Length
+                : DefaultPresetIndex;
+            SelectMaintainPreset(nextIndex, "prts-right-click");
+        }
+
+        private void ResyncMaxDurationTimer()
+        {
+            if (_maintainEndsUtc == DateTime.MinValue || _exiting) return;
+            double remainingMs = (_maintainEndsUtc - DateTime.UtcNow).TotalMilliseconds;
+            if (remainingMs < 1000) remainingMs = 1000;
+            if (remainingMs > int.MaxValue) remainingMs = int.MaxValue;
+            _maxDurationTimer.Stop();
+            _maxDurationTimer.Interval = (int)Math.Ceiling(remainingMs);
+            _maxDurationTimer.Start();
+        }
+
+        private void OnRightClickInput()
+        {
+            PostToUiThread(delegate
+            {
+                if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked) return;
+                // Only cycle duration once the PRTS card is already visible so the first blind click only wakes the card.
+                if (!_hudAwake) return;
+                CycleMaintainDurationPreset();
+            });
+        }
+
         private void OnWakeHint(int escCount)
         {
             PostToUiThread(delegate
@@ -2049,13 +2234,18 @@ namespace AwayScreenOff
 
         private void UpdateHudDisplay()
         {
-            TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - _startedUtc;
+            DateTime nowUtc = DateTime.UtcNow;
+            TimeSpan elapsed = _startedUtc == DateTime.MinValue ? TimeSpan.Zero : nowUtc - _startedUtc;
             if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+            TimeSpan remaining = _maintainEndsUtc == DateTime.MinValue ? _maintainDuration : _maintainEndsUtc - nowUtc;
+            if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+
             string uptimeText = FormatHmsDuration(elapsed);
             string clockText = DateTime.Now.ToString("HH:mm:ss");
+            string footerText = string.Format("{0} · 剩余 {1}", _activePresetShortLabel, FormatHmsDuration(remaining));
             for (int i = 0; i < _blackoutForms.Count; i++)
             {
-                _blackoutForms[i].ShowHud(uptimeText, clockText);
+                _blackoutForms[i].ShowHud(uptimeText, clockText, footerText);
             }
         }
 
@@ -2211,7 +2401,7 @@ namespace AwayScreenOff
             bool alreadyLocked = DesktopHelper.IsSessionLocked();
             if (!alreadyLocked)
             {
-                bool hooksOk = _inputBlocker.Install(OnWakeHint, OnTripleEscExit);
+                bool hooksOk = _inputBlocker.Install(OnWakeHint, OnTripleEscExit, OnRightClickInput);
                 Logger.Log(string.Format(
                     "InputBlocker installed: ok={0}, kb={1}, mouse={2}, note={3}",
                     hooksOk,
@@ -2249,6 +2439,7 @@ namespace AwayScreenOff
                 _keepAlive.DiagnosticNote));
 
             _startedUtc = DateTime.UtcNow;
+            _maintainEndsUtc = _startedUtc + _maintainDuration;
             _awayActive = true;
             _suspended = false;
             _nonDefaultDesktopCount = 0;
@@ -2258,7 +2449,7 @@ namespace AwayScreenOff
             WriteAwayActiveMarker(_startedUtc, _hardwareOff);
 
             _batteryTimer.Start();
-            _maxDurationTimer.Start();
+            ResyncMaxDurationTimer();
             _desktopWatchTimer.Start();
 
             if (_hardwareOff)
@@ -2445,9 +2636,11 @@ namespace AwayScreenOff
         {
             if (_exiting || _suspended) return;
 
-            if (_startedUtc != DateTime.MinValue && (DateTime.UtcNow - _startedUtc) >= MaxDuration)
+            if (_maintainEndsUtc != DateTime.MinValue && DateTime.UtcNow >= _maintainEndsUtc)
             {
-                ExitSafelyWhileLocked("Max duration reached (3 hours). Releasing input hooks, restoring lid action and locking.");
+                EnterRealStandbyAndExit(string.Format(
+                    "Maintain timer reached ({0}). Releasing guards, restoring brightness/lid, locking and entering real sleep.",
+                    _activePresetShortLabel));
                 return;
             }
 
@@ -2456,7 +2649,9 @@ namespace AwayScreenOff
             int pct;
             if (IsLowBattery(out pct))
             {
-                ExitSafelyWhileLocked(string.Format("Low battery protection triggered ({0}% < 30% on battery). Releasing input hooks, restoring lid action and locking.", pct));
+                EnterRealStandbyAndExit(string.Format(
+                    "Low battery protection triggered ({0}% < 30% on battery). Releasing guards, restoring brightness/lid, locking and entering real sleep.",
+                    pct));
             }
         }
 
@@ -2482,7 +2677,7 @@ namespace AwayScreenOff
             }
         }
 
-        private void ExitSafelyWhileLocked(string logReason)
+        private void EnterRealStandbyAndExit(string logReason)
         {
             if (_exiting) return;
             _exiting = true;
@@ -2495,9 +2690,40 @@ namespace AwayScreenOff
 
             CleanupGuardsAndMarkers(true);
 
-            try { NativeMethods.LockWorkStation(); } catch { }
-
             _trayIcon.Visible = false;
+            try
+            {
+                bool locked = NativeMethods.LockWorkStation();
+                Logger.Log("LockWorkStation before real standby: ok=" + locked);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("LockWorkStation failed before real standby: " + ex.Message);
+            }
+
+            _standbyTimer.Start();
+        }
+
+        private void TriggerSystemStandbyAndClose()
+        {
+            try
+            {
+                bool suspended = NativeMethods.SetSuspendState(false, false, false);
+                if (suspended)
+                {
+                    Logger.Log("SetSuspendState(Suspend) succeeded; system entering real standby.");
+                }
+                else
+                {
+                    Logger.Log("SetSuspendState(Suspend) returned false (err=" + Marshal.GetLastWin32Error() + "); falling back to SC_MONITORPOWER=2.");
+                    TurnOffDisplaySync();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("TriggerSystemStandby failed: " + ex.Message + "; falling back to SC_MONITORPOWER=2.");
+                TurnOffDisplaySync();
+            }
             Close();
         }
 
@@ -2700,6 +2926,7 @@ namespace AwayScreenOff
                 if (_desktopWatchTimer != null) _desktopWatchTimer.Dispose();
                 if (_hudTimer != null) _hudTimer.Dispose();
                 if (_hudLiveTimer != null) _hudLiveTimer.Dispose();
+                if (_standbyTimer != null) _standbyTimer.Dispose();
                 if (_exitTimer != null) _exitTimer.Dispose();
                 if (_trayIcon != null)
                 {
@@ -2767,6 +2994,7 @@ namespace AwayScreenOff
                 bool checkMode = false;
                 bool restoreLidMode = false;
                 bool hardwareOff = false;
+                double? initialHoursOverride = null;
                 if (args != null)
                 {
                     for (int i = 0; i < args.Length; i++)
@@ -2775,6 +3003,19 @@ namespace AwayScreenOff
                         if (string.Equals(a, "--check", StringComparison.OrdinalIgnoreCase)) checkMode = true;
                         else if (string.Equals(a, "--restore-lid", StringComparison.OrdinalIgnoreCase)) restoreLidMode = true;
                         else if (string.Equals(a, "--hardware-off", StringComparison.OrdinalIgnoreCase)) hardwareOff = true;
+                        else if (string.Equals(a, "--hours", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                        {
+                            double h;
+                            if (double.TryParse(
+                                args[i + 1],
+                                System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                out h) && h > 0)
+                            {
+                                initialHoursOverride = h;
+                            }
+                            i++;
+                        }
                     }
                 }
 
@@ -2813,7 +3054,7 @@ namespace AwayScreenOff
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
 
-                    using (var form = new AwayWatcherForm(releaseMutexOnce, hardwareOff))
+                    using (var form = new AwayWatcherForm(releaseMutexOnce, hardwareOff, initialHoursOverride))
                     {
                         form.BeginAwaySequence();
                         Application.Run(form);
@@ -2910,7 +3151,8 @@ namespace AwayScreenOff
                 }
 
                 lines.Add(string.Format(
-                    "policy=default_mode=active_blackout, legacy_flag=--hardware-off, max_duration_hours=3, low_battery_cutoff_lt={0}%",
+                    "policy=default_mode=active_blackout, default_maintain_hours={0}, presets_hours=0.5/1/1.5/2/2.5/3, legacy_flag=--hardware-off, low_battery_cutoff_lt={1}%",
+                    AwayWatcherForm.DefaultMaintainHours.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture),
                     AwayWatcherForm.LowBatteryPercentThreshold));
             }
             catch (Exception ex)
