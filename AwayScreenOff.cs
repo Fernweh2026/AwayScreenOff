@@ -2925,6 +2925,15 @@ namespace AwayScreenOff
                 long wp = m.WParam.ToInt64();
                 if (wp == NativeMethods.PBT_APMSUSPEND)
                 {
+                    if (_awaitingDisplayOffBeforeClose)
+                    {
+                        _awaitingDisplayOffBeforeClose = false;
+                        _keepScreenOffTimer.Stop();
+                        _exitTimer.Stop();
+                        Logger.Log("PBT_APMSUSPEND received while settling standby fallback; closing cleanly.");
+                        Close();
+                        return;
+                    }
                     if (!_exiting && !_suspended)
                     {
                         _suspended = true;
