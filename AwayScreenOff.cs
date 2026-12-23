@@ -261,6 +261,7 @@ namespace AwayScreenOff
         private Action<int> _onWakeHint;
         private Action _onTripleEscExit;
         private Action _onRightClick;
+        private Action _onMiddleClick;
         private bool _blocking;
         private bool _escDown;
         private int _escPressCount;
@@ -286,12 +287,13 @@ namespace AwayScreenOff
         public long BlockedMouseCount { get { return Interlocked.Read(ref _blockedMouseCount); } }
         public string DiagnosticNote { get; private set; }
 
-        public bool Install(Action<int> onWakeHint, Action onTripleEscExit, Action onRightClick = null)
+        public bool Install(Action<int> onWakeHint, Action onTripleEscExit, Action onRightClick = null, Action onMiddleClick = null)
         {
             Uninstall();
             _onWakeHint = onWakeHint;
             _onTripleEscExit = onTripleEscExit;
             _onRightClick = onRightClick;
+            _onMiddleClick = onMiddleClick;
             _escDown = false;
             _escPressCount = 0;
             _escWindowStartTick = 0;
@@ -343,6 +345,7 @@ namespace AwayScreenOff
             _onWakeHint = null;
             _onTripleEscExit = null;
             _onRightClick = null;
+            _onMiddleClick = null;
             _escDown = false;
             _escPressCount = 0;
 
@@ -422,8 +425,12 @@ namespace AwayScreenOff
                     NotifyRightClick();
                     NotifyWakeHint(GetCurrentEscCountIfFresh(), true);
                 }
-                else if (msg == NativeMethods.WM_LBUTTONDOWN ||
-                    msg == NativeMethods.WM_MBUTTONDOWN)
+                else if (msg == NativeMethods.WM_MBUTTONDOWN)
+                {
+                    NotifyMiddleClick();
+                    NotifyWakeHint(GetCurrentEscCountIfFresh(), true);
+                }
+                else if (msg == NativeMethods.WM_LBUTTONDOWN)
                 {
                     NotifyWakeHint(GetCurrentEscCountIfFresh(), true);
                 }
@@ -498,6 +505,15 @@ namespace AwayScreenOff
         private void NotifyRightClick()
         {
             Action cb = _onRightClick;
+            if (cb != null)
+            {
+                try { cb(); } catch { }
+            }
+        }
+
+        private void NotifyMiddleClick()
+        {
+            Action cb = _onMiddleClick;
             if (cb != null)
             {
                 try { cb(); } catch { }
@@ -800,12 +816,14 @@ namespace AwayScreenOff
 
         public bool DimToZero()
         {
+            return DimToLevel(0);
+        }
+
+        public bool DimToLevel(byte level)
+        {
             lock (_sync)
             {
                 if (_disposed || _restored) return false;
-                if (_dimmed) return true;
-
-                _savedLevels.Clear();
 
                 try
                 {
@@ -817,16 +835,23 @@ namespace AwayScreenOff
                         return false;
                     }
 
-                    Dictionary<string, byte> current = ReadLevels(sm, scope);
-                    foreach (KeyValuePair<string, byte> kv in current)
+                    if (!_dimmed)
                     {
-                        _savedLevels[kv.Key] = kv.Value;
+                        _savedLevels.Clear();
+                        Dictionary<string, byte> current = ReadLevels(sm, scope);
+                        foreach (KeyValuePair<string, byte> kv in current)
+                        {
+                            _savedLevels[kv.Key] = kv.Value;
+                        }
                     }
 
-                    int applied = SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
-                    _dimmed = applied > 0;
-                    DiagnosticNote = string.Format("snapshot={0}, dimmed={1}", _savedLevels.Count, applied);
-                    return _dimmed;
+                    int applied = SetBrightnessForAll(sm, scope, delegate(string instanceName) { return level; }, 1);
+                    if (!_dimmed)
+                    {
+                        _dimmed = applied > 0;
+                    }
+                    DiagnosticNote = string.Format("snapshot={0}, level={1}, applied={2}", _savedLevels.Count, level, applied);
+                    return _dimmed || applied > 0;
                 }
                 catch (Exception ex)
                 {
@@ -862,6 +887,11 @@ namespace AwayScreenOff
 
         public void ReDimToZero()
         {
+            ReDimToLevel(0);
+        }
+
+        public void ReDimToLevel(byte level)
+        {
             lock (_sync)
             {
                 if (_disposed || !_dimmed || _restored) return;
@@ -870,7 +900,7 @@ namespace AwayScreenOff
                     Assembly sm;
                     object scope;
                     if (!TryConnectWmi(out sm, out scope)) return;
-                    SetBrightnessForAll(sm, scope, delegate(string instanceName) { return (byte)0; }, 1);
+                    SetBrightnessForAll(sm, scope, delegate(string instanceName) { return level; }, 1);
                 }
                 catch { }
             }
@@ -1142,11 +1172,11 @@ namespace AwayScreenOff
                 Math.Max(12, (ClientSize.Height - _hudPanel.Height) / 2));
         }
 
-        public void ShowHud(string uptimeText, string clockText, string footerStatusText = null)
+        public void ShowHud(string uptimeText, string clockText, string footerStatusText = null, bool dimOnlyTheme = false)
         {
             if (!_isPrimary || _hudPanel == null || IsDisposed) return;
             LayoutOverlay();
-            _hudPanel.UpdateTelemetry(uptimeText, clockText, footerStatusText);
+            _hudPanel.UpdateTelemetry(uptimeText, clockText, footerStatusText, dimOnlyTheme);
             _hudPanel.Visible = true;
             _hudPanel.BringToFront();
         }
@@ -1157,15 +1187,16 @@ namespace AwayScreenOff
             _hudPanel.Visible = false;
         }
 
-        private sealed class PrtsTerminalPanel : Panel
+        internal sealed class PrtsTerminalPanel : Panel
         {
-            private const int LogicalWidth = 560;
-            private const int LogicalHeight = 236;
-            private const int Chamfer = 16;
+            public const int LogicalWidth = 560;
+            public const int LogicalHeight = 236;
+            public const int Chamfer = 16;
             private float _dpiScale = 1f;
             private string _uptimeText = "00:00:00";
             private string _clockText = "--:--:--";
             private string _footerText = "RHODES // NO-SLEEP";
+            private bool _dimOnlyTheme;
 
             public PrtsTerminalPanel()
             {
@@ -1179,6 +1210,7 @@ namespace AwayScreenOff
             public string UptimeText { get { return _uptimeText; } }
             public string ClockText { get { return _clockText; } }
             public string FooterText { get { return _footerText; } }
+            public float DpiScale { get { return _dpiScale; } }
 
             protected override void OnHandleCreated(EventArgs e)
             {
@@ -1210,19 +1242,20 @@ namespace AwayScreenOff
                 }
             }
 
-            public void UpdateTelemetry(string uptimeText, string clockText, string footerStatusText = null)
+            public void UpdateTelemetry(string uptimeText, string clockText, string footerStatusText = null, bool dimOnlyTheme = false)
             {
                 string nextUptime = string.IsNullOrEmpty(uptimeText) ? "00:00:00" : uptimeText;
                 string nextClock = string.IsNullOrEmpty(clockText) ? DateTime.Now.ToString("HH:mm:ss") : clockText;
                 string nextFooter = string.IsNullOrEmpty(footerStatusText) ? "RHODES // NO-SLEEP" : footerStatusText;
-                if (nextUptime == _uptimeText && nextClock == _clockText && nextFooter == _footerText && Visible) return;
+                if (nextUptime == _uptimeText && nextClock == _clockText && nextFooter == _footerText && dimOnlyTheme == _dimOnlyTheme && Visible) return;
                 _uptimeText = nextUptime;
                 _clockText = nextClock;
                 _footerText = nextFooter;
+                _dimOnlyTheme = dimOnlyTheme;
                 Invalidate();
             }
 
-            private static GraphicsPath BuildChamferedRect(RectangleF rect, float cutTopRight, float cutBottomLeft)
+            public static GraphicsPath BuildChamferedRect(RectangleF rect, float cutTopRight, float cutBottomLeft)
             {
                 var path = new GraphicsPath();
                 float l = rect.Left;
@@ -1253,14 +1286,20 @@ namespace AwayScreenOff
                 Color cardBg = Color.FromArgb(11, 15, 20);
                 Color headerBg = Color.FromArgb(16, 22, 30);
                 Color moduleBg = Color.FromArgb(15, 22, 32);
-                Color borderSlate = Color.FromArgb(42, 58, 75);
-                Color moduleBorder = Color.FromArgb(28, 40, 54);
-                Color cyan = Color.FromArgb(34, 211, 238);
-                Color cyanDim = Color.FromArgb(20, 108, 126);
+                Color borderSlate = _dimOnlyTheme ? Color.FromArgb(78, 92, 108) : Color.FromArgb(42, 58, 75);
+                Color moduleBorder = _dimOnlyTheme ? Color.FromArgb(48, 58, 70) : Color.FromArgb(28, 40, 54);
+                Color accent = _dimOnlyTheme ? Color.FromArgb(241, 245, 249) : Color.FromArgb(34, 211, 238);
+                Color accentDim = _dimOnlyTheme ? Color.FromArgb(148, 163, 184) : Color.FromArgb(20, 108, 126);
+                Color stripeColor = _dimOnlyTheme ? Color.FromArgb(72, 241, 245, 249) : Color.FromArgb(65, 34, 211, 238);
+                Color pillFillColor = _dimOnlyTheme ? Color.FromArgb(30, 241, 245, 249) : Color.FromArgb(24, 34, 211, 238);
                 Color whiteBright = Color.FromArgb(248, 250, 252);
                 Color whiteSoft = Color.FromArgb(226, 232, 240);
                 Color textSlate = Color.FromArgb(148, 163, 184);
                 Color textMuted = Color.FromArgb(92, 108, 126);
+
+                string headerTitle = _dimOnlyTheme ? "PRTS // LOW-LIGHT TERMINAL" : "PRTS // STANDBY TERMINAL";
+                string pillText = _dimOnlyTheme ? "DIM 5%" : "ONLINE";
+                string statusText = _dimOnlyTheme ? "低亮防误触中 · 桌面保持可见" : "后台运行中 · 任务照常执行";
 
                 var cardRect = new RectangleF(1f, 1f, LogicalWidth - 3f, LogicalHeight - 3f);
                 using (GraphicsPath outerPath = BuildChamferedRect(cardRect, Chamfer, Chamfer))
@@ -1279,7 +1318,7 @@ namespace AwayScreenOff
                         {
                             g.FillRectangle(hdrBrush, 0, 0, LogicalWidth, 44);
                         }
-                        using (var stripePen = new Pen(Color.FromArgb(65, 34, 211, 238), 2f))
+                        using (var stripePen = new Pen(stripeColor, 2f))
                         {
                             for (int sx = LogicalWidth - 96; sx < LogicalWidth - 20; sx += 9)
                             {
@@ -1296,7 +1335,7 @@ namespace AwayScreenOff
                 }
 
                 // Left vertical status strip & header divider.
-                using (var leftBarBrush = new SolidBrush(cyan))
+                using (var leftBarBrush = new SolidBrush(accent))
                 {
                     g.FillRectangle(leftBarBrush, 1f, 52f, 3f, 118f);
                 }
@@ -1305,7 +1344,7 @@ namespace AwayScreenOff
                     g.DrawLine(divPen, 16f, 44f, LogicalWidth - 16f, 44f);
                     g.DrawLine(divPen, 16f, LogicalHeight - 48f, LogicalWidth - 16f, LogicalHeight - 48f);
                 }
-                using (var accentPen = new Pen(cyan, 2f))
+                using (var accentPen = new Pen(accent, 2f))
                 {
                     g.DrawLine(accentPen, 16f, 44f, 88f, 44f);
                     // Top-left & Bottom-right tactical corner L-brackets.
@@ -1316,7 +1355,7 @@ namespace AwayScreenOff
                 }
 
                 // Header brand & badge.
-                using (var badgeBrush = new SolidBrush(cyan))
+                using (var badgeBrush = new SolidBrush(accent))
                 {
                     g.FillRectangle(badgeBrush, 18f, 18f, 8f, 8f);
                 }
@@ -1326,35 +1365,35 @@ namespace AwayScreenOff
                 using (var numFont = new Font("Consolas", 36f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var statusFont = new Font("Microsoft YaHei UI", 13.3f, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var footerFont = new Font("Microsoft YaHei UI", 11.0f, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var cyanBrush = new SolidBrush(cyan))
+                using (var accentBrush = new SolidBrush(accent))
                 using (var whiteBrush = new SolidBrush(whiteBright))
                 using (var softBrush = new SolidBrush(whiteSoft))
                 using (var slateBrush = new SolidBrush(textSlate))
                 using (var mutedBrush = new SolidBrush(textMuted))
                 {
-                    g.DrawString("PRTS // STANDBY TERMINAL", hdrFont, cyanBrush, 34f, 14f);
+                    g.DrawString(headerTitle, hdrFont, accentBrush, 34f, 14f);
 
-                    var pillRect = new Rectangle(LogicalWidth - 172, 13, 62, 19);
-                    using (var pillFill = new SolidBrush(Color.FromArgb(24, 34, 211, 238)))
-                    using (var pillPen = new Pen(cyanDim, 1f))
+                    var pillRect = new Rectangle(LogicalWidth - 180, 13, 70, 19);
+                    using (var pillFill = new SolidBrush(pillFillColor))
+                    using (var pillPen = new Pen(accentDim, 1f))
                     {
                         g.FillRectangle(pillFill, pillRect);
                         g.DrawRectangle(pillPen, pillRect);
                     }
                     using (var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     {
-                        g.DrawString("ONLINE", pillFont, cyanBrush, pillRect, centerFmt);
+                        g.DrawString(pillText, pillFont, accentBrush, pillRect, centerFmt);
                     }
 
                     // Two telemetry sub-cards: UPTIME & LOCAL TIME.
                     var leftMod = new RectangleF(20f, 58f, 252f, 114f);
                     var rightMod = new RectangleF(288f, 58f, 252f, 114f);
-                    DrawModuleCard(g, leftMod, 10f, 0f, moduleBg, moduleBorder, cyan, "// 已运行时长 · UPTIME", _uptimeText, tagFont, numFont, slateBrush, whiteBrush);
+                    DrawModuleCard(g, leftMod, 10f, 0f, moduleBg, moduleBorder, accent, "// 已运行时长 · UPTIME", _uptimeText, tagFont, numFont, slateBrush, whiteBrush);
                     DrawModuleCard(g, rightMod, 10f, 0f, moduleBg, moduleBorder, Color.FromArgb(71, 85, 105), "// 当前时间 · CLOCK", _clockText, tagFont, numFont, slateBrush, softBrush);
 
                     // Bottom status line (strictly no unlock-key hints).
-                    g.FillEllipse(cyanBrush, 20f, LogicalHeight - 30f, 7f, 7f);
-                    g.DrawString("后台运行中 · 任务照常执行", statusFont, softBrush, 34f, LogicalHeight - 35f);
+                    g.FillEllipse(accentBrush, 20f, LogicalHeight - 30f, 7f, 7f);
+                    g.DrawString(statusText, statusFont, softBrush, 34f, LogicalHeight - 35f);
 
                     using (var rightFmt = new StringFormat { Alignment = StringAlignment.Far })
                     {
@@ -1429,6 +1468,105 @@ namespace AwayScreenOff
                     bounds.Height,
                     NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
             }
+        }
+
+        public void ReinforceTopMost()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            NativeMethods.SetWindowPos(
+                Handle,
+                NativeMethods.HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+    }
+
+    internal sealed class PrtsHudForm : Form
+    {
+        private readonly BlackoutForm.PrtsTerminalPanel _hudPanel;
+
+        public PrtsHudForm()
+        {
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(11, 15, 20);
+            TopMost = true;
+
+            _hudPanel = new BlackoutForm.PrtsTerminalPanel();
+            _hudPanel.Location = new System.Drawing.Point(0, 0);
+            Controls.Add(_hudPanel);
+            SyncSizeAndPosition(Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, 1920, 1080));
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80 | 0x08000000;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        public void SyncSizeAndPosition(Rectangle primaryBounds)
+        {
+            if (IsDisposed) return;
+            _hudPanel.SyncDpiScale();
+            int w = _hudPanel.Width;
+            int h = _hudPanel.Height;
+            int x = primaryBounds.X + Math.Max(0, (primaryBounds.Width - w) / 2);
+            int y = primaryBounds.Y + Math.Max(0, (primaryBounds.Height - h) / 2);
+
+            if (ClientSize.Width != w || ClientSize.Height != h)
+            {
+                ClientSize = new System.Drawing.Size(w, h);
+                float scale = Math.Max(1f, _hudPanel.DpiScale);
+                float cut = BlackoutForm.PrtsTerminalPanel.Chamfer * scale;
+                using (GraphicsPath clipPath = BlackoutForm.PrtsTerminalPanel.BuildChamferedRect(
+                    new RectangleF(0f, 0f, w, h),
+                    cut + scale,
+                    cut + scale))
+                {
+                    Region prev = Region;
+                    Region = new Region(clipPath);
+                    if (prev != null) prev.Dispose();
+                }
+            }
+
+            Bounds = new Rectangle(x, y, w, h);
+            if (IsHandleCreated)
+            {
+                NativeMethods.SetWindowPos(
+                    Handle,
+                    NativeMethods.HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+            }
+        }
+
+        public void ShowHud(string uptimeText, string clockText, string footerStatusText, bool dimOnlyTheme)
+        {
+            if (IsDisposed) return;
+            Rectangle primaryBounds = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
+            _hudPanel.UpdateTelemetry(uptimeText, clockText, footerStatusText, dimOnlyTheme);
+            _hudPanel.Visible = true;
+            if (!Visible)
+            {
+                Show();
+            }
+            SyncSizeAndPosition(primaryBounds);
         }
 
         public void ReinforceTopMost()
@@ -1782,11 +1920,15 @@ namespace AwayScreenOff
         private readonly BrightnessGuard _brightnessGuard = new BrightnessGuard();
         private readonly InputBlocker _inputBlocker = new InputBlocker();
         private readonly List<BlackoutForm> _blackoutForms = new List<BlackoutForm>();
+        private PrtsHudForm _floatingHudForm;
         private readonly Action _releaseSingleInstanceLock;
         private readonly bool _hardwareOff;
+        private bool _dimOnly;
         private readonly Icon _appIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly NotifyIcon _trayIcon;
+        private ToolStripMenuItem _modeBlackoutMenuItem;
+        private ToolStripMenuItem _modeDimOnlyMenuItem;
         private readonly System.Windows.Forms.Timer _graceTimer;
         private readonly System.Windows.Forms.Timer _batteryTimer;
         private readonly System.Windows.Forms.Timer _maxDurationTimer;
@@ -1843,6 +1985,8 @@ namespace AwayScreenOff
         private const int MonitorReOffCooldownMs = 1200;
         public const double DefaultMaintainHours = 1.5;
         public const int LowBatteryPercentThreshold = 30;
+        private const byte BlackoutWakeBrightnessLevel = 22;
+        private const byte DimOnlyBrightnessLevel = 5;
 
         public AwayWatcherForm(Action releaseSingleInstanceLock, bool hardwareOff, double? initialHoursOverride = null)
         {
@@ -1875,6 +2019,21 @@ namespace AwayScreenOff
                 _durationMenuItems.Add(presetItem);
             }
             _trayMenu.Items.Add(durationMenu);
+            if (!_hardwareOff)
+            {
+                var modeMenu = new ToolStripMenuItem("显示模式");
+                _modeBlackoutMenuItem = new ToolStripMenuItem("黑屏遮罩（默认）");
+                _modeBlackoutMenuItem.Checked = !_dimOnly;
+                _modeBlackoutMenuItem.Click += delegate { SetDisplayMode(false, "tray-menu"); };
+                modeMenu.DropDownItems.Add(_modeBlackoutMenuItem);
+
+                _modeDimOnlyMenuItem = new ToolStripMenuItem("仅最低亮度（5%）");
+                _modeDimOnlyMenuItem.Checked = _dimOnly;
+                _modeDimOnlyMenuItem.Click += delegate { SetDisplayMode(true, "tray-menu"); };
+                modeMenu.DropDownItems.Add(_modeDimOnlyMenuItem);
+
+                _trayMenu.Items.Add(modeMenu);
+            }
             _trayMenu.Items.Add(new ToolStripSeparator());
             var stopItem = new ToolStripMenuItem("立即结束维持并恢复正常");
             stopItem.Click += delegate { FinishAndRestore("手动恢复正常睡眠模式"); };
@@ -1976,13 +2135,13 @@ namespace AwayScreenOff
             AppDomain.CurrentDomain.BaseDirectory,
             "away_active.json");
 
-        private static void WriteAwayActiveMarker(DateTime startedUtc, bool hardwareOff)
+        private static void WriteAwayActiveMarker(DateTime startedUtc, bool hardwareOff, bool dimOnly)
         {
             string tmpPath = AwayActiveMarkerPath + ".tmp";
             try
             {
                 int pid = Process.GetCurrentProcess().Id;
-                string mode = hardwareOff ? "hardware-off" : "active-blackout";
+                string mode = hardwareOff ? "hardware-off" : (dimOnly ? "dim-only" : "active-blackout");
                 string json = string.Format(
                     "{{\"pid\":{0},\"startedUtc\":\"{1:O}\",\"notifyWeChatOnSessionDone\":true,\"mode\":\"{2}\"}}",
                     pid,
@@ -2151,12 +2310,82 @@ namespace AwayScreenOff
         {
             try
             {
-                string modeTag = _hardwareOff ? "硬件息屏" : "维持 " + _activePresetShortLabel;
+                string modeTag = _hardwareOff
+                    ? "硬件息屏"
+                    : (_dimOnly ? "低亮5% " + _activePresetShortLabel : "维持 " + _activePresetShortLabel);
                 string txt = string.Format("息屏工作（{0} · 连按3次Esc退出）", modeTag);
                 if (txt.Length >= 64) txt = txt.Substring(0, 63);
                 _trayIcon.Text = txt;
             }
             catch { }
+        }
+
+        private void UpdateModeMenuChecks()
+        {
+            if (_modeBlackoutMenuItem != null) _modeBlackoutMenuItem.Checked = !_dimOnly;
+            if (_modeDimOnlyMenuItem != null) _modeDimOnlyMenuItem.Checked = _dimOnly;
+        }
+
+        private void SetDisplayMode(bool dimOnly, string triggerSource)
+        {
+            if (_hardwareOff || _exiting || _suspended || _dimOnly == dimOnly) return;
+            _dimOnly = dimOnly;
+            UpdateModeMenuChecks();
+            UpdateTrayIconText();
+
+            if (!_awayActive)
+            {
+                Logger.Log(string.Format("Display mode pre-selected via {0}: dimOnly={1}", triggerSource, _dimOnly));
+                return;
+            }
+
+            WriteAwayActiveMarker(_startedUtc, _hardwareOff, _dimOnly);
+            if (_sessionLocked)
+            {
+                Logger.Log(string.Format("Display mode updated while locked via {0}: dimOnly={1}", triggerSource, _dimOnly));
+                return;
+            }
+
+            if (_dimOnly)
+            {
+                DisposeBlackoutFormsOnly();
+                if (!_cursorHidden)
+                {
+                    try { Cursor.Hide(); _cursorHidden = true; } catch { }
+                }
+                _hudAwake = true;
+                UpdateHudDisplay();
+                _hudTimer.Stop();
+                _hudTimer.Start();
+                _hudLiveTimer.Start();
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    _brightnessGuard.DimToLevel(DimOnlyBrightnessLevel);
+                    Logger.Log(string.Format(
+                        "Display mode switched via {0} -> dim-only (level={1}, brightness={2})",
+                        triggerSource,
+                        DimOnlyBrightnessLevel,
+                        _brightnessGuard.DiagnosticNote ?? "none"));
+                });
+            }
+            else
+            {
+                HideFloatingHudForm();
+                ShowBlackoutAndHideCursor();
+                _hudAwake = true;
+                UpdateHudDisplay();
+                _hudTimer.Stop();
+                _hudTimer.Start();
+                _hudLiveTimer.Start();
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    _brightnessGuard.PulseWakeLevel(BlackoutWakeBrightnessLevel);
+                    Logger.Log(string.Format(
+                        "Display mode switched via {0} -> active-blackout (wakePulse={1})",
+                        triggerSource,
+                        BlackoutWakeBrightnessLevel));
+                });
+            }
         }
 
         private void SelectMaintainPreset(int index, string triggerSource)
@@ -2228,6 +2457,17 @@ namespace AwayScreenOff
             });
         }
 
+        private void OnMiddleClickInput()
+        {
+            PostToUiThread(delegate
+            {
+                if (_hardwareOff || !_awayActive || _exiting || _suspended || _sessionLocked) return;
+                // Only toggle display mode once the PRTS card is already visible so the first blind click only wakes the card.
+                if (!_hudAwake) return;
+                SetDisplayMode(!_dimOnly, "prts-middle-click");
+            });
+        }
+
         private void OnWakeHint(int escCount)
         {
             PostToUiThread(delegate
@@ -2241,10 +2481,13 @@ namespace AwayScreenOff
                 if (!_hudAwake)
                 {
                     _hudAwake = true;
-                    ThreadPool.QueueUserWorkItem(delegate
+                    if (!_dimOnly)
                     {
-                        _brightnessGuard.PulseWakeLevel(22);
-                    });
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            _brightnessGuard.PulseWakeLevel(BlackoutWakeBrightnessLevel);
+                        });
+                    }
                 }
             });
         }
@@ -2260,9 +2503,20 @@ namespace AwayScreenOff
             string uptimeText = FormatHmsDuration(elapsed);
             string clockText = DateTime.Now.ToString("HH:mm:ss");
             string footerText = string.Format("{0} · 剩余 {1}", _activePresetShortLabel, FormatHmsDuration(remaining));
-            for (int i = 0; i < _blackoutForms.Count; i++)
+            if (_dimOnly)
             {
-                _blackoutForms[i].ShowHud(uptimeText, clockText, footerText);
+                if (_floatingHudForm == null || _floatingHudForm.IsDisposed)
+                {
+                    _floatingHudForm = new PrtsHudForm();
+                }
+                _floatingHudForm.ShowHud(uptimeText, clockText, footerText, true);
+            }
+            else
+            {
+                for (int i = 0; i < _blackoutForms.Count; i++)
+                {
+                    _blackoutForms[i].ShowHud(uptimeText, clockText, footerText, false);
+                }
             }
         }
 
@@ -2285,10 +2539,14 @@ namespace AwayScreenOff
             {
                 _blackoutForms[i].HideHud();
             }
+            if (_floatingHudForm != null && !_floatingHudForm.IsDisposed)
+            {
+                _floatingHudForm.Hide();
+            }
             if (_hudAwake)
             {
                 _hudAwake = false;
-                if (!_hardwareOff && _awayActive && !_exiting && !_suspended && !_sessionLocked)
+                if (!_hardwareOff && !_dimOnly && _awayActive && !_exiting && !_suspended && !_sessionLocked)
                 {
                     ThreadPool.QueueUserWorkItem(delegate
                     {
@@ -2308,6 +2566,32 @@ namespace AwayScreenOff
             });
         }
 
+        private void DisposeBlackoutFormsOnly()
+        {
+            for (int i = 0; i < _blackoutForms.Count; i++)
+            {
+                DisposeBlackoutForm(_blackoutForms[i]);
+            }
+            _blackoutForms.Clear();
+        }
+
+        private void HideFloatingHudForm()
+        {
+            if (_floatingHudForm != null)
+            {
+                try
+                {
+                    if (!_floatingHudForm.IsDisposed)
+                    {
+                        _floatingHudForm.Close();
+                        _floatingHudForm.Dispose();
+                    }
+                }
+                catch { }
+                _floatingHudForm = null;
+            }
+        }
+
         private void HideBlackoutAndRestoreCursor()
         {
             _hudTimer.Stop();
@@ -2318,11 +2602,8 @@ namespace AwayScreenOff
                 try { Cursor.Show(); } catch { }
                 _cursorHidden = false;
             }
-            for (int i = 0; i < _blackoutForms.Count; i++)
-            {
-                DisposeBlackoutForm(_blackoutForms[i]);
-            }
-            _blackoutForms.Clear();
+            HideFloatingHudForm();
+            DisposeBlackoutFormsOnly();
         }
 
         private static void DisposeBlackoutForm(BlackoutForm form)
@@ -2338,8 +2619,19 @@ namespace AwayScreenOff
             {
                 if (!_hardwareOff && _awayActive && !_exiting && !_suspended && !_sessionLocked)
                 {
-                    Logger.Log("DisplaySettingsChanged detected; syncing blackout forms.");
-                    SyncBlackoutForms();
+                    if (_dimOnly)
+                    {
+                        if (_hudAwake && _floatingHudForm != null && !_floatingHudForm.IsDisposed)
+                        {
+                            Rectangle primaryBounds = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
+                            _floatingHudForm.SyncSizeAndPosition(primaryBounds);
+                        }
+                    }
+                    else
+                    {
+                        Logger.Log("DisplaySettingsChanged detected; syncing blackout forms.");
+                        SyncBlackoutForms();
+                    }
                 }
             });
         }
@@ -2426,7 +2718,7 @@ namespace AwayScreenOff
             bool alreadyLocked = DesktopHelper.IsSessionLocked();
             if (!alreadyLocked)
             {
-                bool hooksOk = _inputBlocker.Install(OnWakeHint, OnTripleEscExit, OnRightClickInput);
+                bool hooksOk = _inputBlocker.Install(OnWakeHint, OnTripleEscExit, OnRightClickInput, OnMiddleClickInput);
                 Logger.Log(string.Format(
                     "InputBlocker installed: ok={0}, kb={1}, mouse={2}, note={3}",
                     hooksOk,
@@ -2456,7 +2748,7 @@ namespace AwayScreenOff
                 !_hardwareOff);
             Logger.Log(string.Format(
                 "PowerKeepAlive: mode={0}, system={1}, execution={2}, display={3}, legacy={4}, note={5}",
-                _hardwareOff ? "hardware-off" : "active-blackout",
+                _hardwareOff ? "hardware-off" : (_dimOnly ? "dim-only" : "active-blackout"),
                 _keepAlive.SystemRequestActive,
                 _keepAlive.ExecutionRequestActive,
                 _keepAlive.DisplayRequestActive,
@@ -2471,7 +2763,7 @@ namespace AwayScreenOff
             _lockedSettleReOffCount = 0;
 
             AcquireAwayActiveMutex();
-            WriteAwayActiveMarker(_startedUtc, _hardwareOff);
+            WriteAwayActiveMarker(_startedUtc, _hardwareOff, _dimOnly);
 
             _batteryTimer.Start();
             ResyncMaxDurationTimer();
@@ -2491,17 +2783,35 @@ namespace AwayScreenOff
                 {
                     try { _trayMenu.Close(); } catch { }
                 }
-                ShowBlackoutAndHideCursor();
-                int screenCount = _blackoutForms.Count;
-                // Run WMI brightness dimming off the UI thread so WH_KEYBOARD_LL / WH_MOUSE_LL hooks stay lock-free.
-                ThreadPool.QueueUserWorkItem(delegate
+                if (_dimOnly)
                 {
-                    _brightnessGuard.DimToZero();
-                    Logger.Log(string.Format(
-                        "ActiveBlackout engaged: screens={0}, brightness={1}",
-                        screenCount,
-                        _brightnessGuard.DiagnosticNote ?? "none"));
-                });
+                    if (!_cursorHidden)
+                    {
+                        try { Cursor.Hide(); _cursorHidden = true; } catch { }
+                    }
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        _brightnessGuard.DimToLevel(DimOnlyBrightnessLevel);
+                        Logger.Log(string.Format(
+                            "DimOnly engaged: level={0}, brightness={1}",
+                            DimOnlyBrightnessLevel,
+                            _brightnessGuard.DiagnosticNote ?? "none"));
+                    });
+                }
+                else
+                {
+                    ShowBlackoutAndHideCursor();
+                    int screenCount = _blackoutForms.Count;
+                    // Run WMI brightness dimming off the UI thread so WH_KEYBOARD_LL / WH_MOUSE_LL hooks stay lock-free.
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        _brightnessGuard.DimToZero();
+                        Logger.Log(string.Format(
+                            "ActiveBlackout engaged: screens={0}, brightness={1}",
+                            screenCount,
+                            _brightnessGuard.DiagnosticNote ?? "none"));
+                    });
+                }
             }
             else
             {
@@ -2688,9 +2998,19 @@ namespace AwayScreenOff
 
             if (!_hardwareOff && !_sessionLocked)
             {
-                for (int i = 0; i < _blackoutForms.Count; i++)
+                if (_dimOnly)
                 {
-                    _blackoutForms[i].ReinforceTopMost();
+                    if (_hudAwake && _floatingHudForm != null && !_floatingHudForm.IsDisposed)
+                    {
+                        _floatingHudForm.ReinforceTopMost();
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < _blackoutForms.Count; i++)
+                    {
+                        _blackoutForms[i].ReinforceTopMost();
+                    }
                 }
             }
 
