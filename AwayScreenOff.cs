@@ -1984,7 +1984,7 @@ namespace AwayScreenOff
         private const int MaxLockedSettleReOffAttempts = 5;
         private const int MonitorReOffCooldownMs = 1200;
         public const double DefaultMaintainHours = 1.5;
-        public const int LowBatteryPercentThreshold = 30;
+        public const int LowBatteryPercentThreshold = 20;
         private const byte BlackoutWakeBrightnessLevel = 22;
         private const byte DimOnlyBrightnessLevel = 5;
 
@@ -2646,7 +2646,7 @@ namespace AwayScreenOff
                 ReleaseSingleInstanceLockSafe();
                 ShowNotificationAndExit(
                     "未启动息屏保活",
-                    string.Format("当前未插电且电量仅 {0}%（低于30%），为避免耗尽已跳过保活。", pct),
+                    string.Format("当前未插电且电量仅 {0}%（低于{1}%），为避免耗尽已跳过保活。", pct, LowBatteryPercentThreshold),
                     ToolTipIcon.Warning);
                 return;
             }
@@ -2710,7 +2710,7 @@ namespace AwayScreenOff
                 ReleaseSingleInstanceLockSafe();
                 ShowNotificationAndExit(
                     "未启动息屏保活",
-                    string.Format("当前未插电且电量仅 {0}%（低于30%），为避免耗尽已取消息屏。", pct),
+                    string.Format("当前未插电且电量仅 {0}%（低于{1}%），为避免耗尽已取消息屏。", pct, LowBatteryPercentThreshold),
                     ToolTipIcon.Warning);
                 return;
             }
@@ -3028,8 +3028,9 @@ namespace AwayScreenOff
             if (IsLowBattery(out pct))
             {
                 EnterRealStandbyAndExit(string.Format(
-                    "Low battery protection triggered ({0}% < 30% on battery). Releasing guards, restoring brightness/lid, locking and entering real sleep.",
-                    pct));
+                    "Low battery protection triggered ({0}% < {1}% on battery). Releasing guards, restoring brightness/lid, locking and entering real sleep.",
+                    pct,
+                    LowBatteryPercentThreshold));
             }
         }
 
